@@ -1,0 +1,19 @@
+services:
+  openslot:
+    build: .
+    # Or use the published image instead of building:
+    # image: ghcr.io/OWNER/openslot:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env # copy .env.example to .env to change settings; works without it too
+        required: false
+    volumes:
+      - openslot-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  openslot-data:

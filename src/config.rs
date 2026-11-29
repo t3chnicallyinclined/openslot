@@ -1,0 +1,728 @@
+//! Everything the owner can set, read once at start from environment variables.
+//!
+//! A bad value stops the program with a message that names the variable. Nothing here prints a secret.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use axum::http::HeaderName;
+use chrono::Duration;
+use chrono_tz::Tz;
+use lettre::message::Mailbox;
+
+use crate::schedule::{self, Schedule};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Modes {
+    pub video: bool,
+    pub phone: bool,
+}
+
+impl Modes {
+    pub fn names(self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.video {
+            v.push("video");
+        }
+        if self.phone {
+            v.push("phone");
+        }
+        v
+    }
+}
+
+pub struct Smtp {
+    pub host: String,
+    pub port: u16,
+    pub auth: Option<(String, String)>,
+    pub from: Mailbox,
+    pub to: Mailbox,
+}
+
+pub struct GoogleCfg {
+    pub client_id: String,
+    pub client_secret: String,
+    pub refresh_token: String,
+    pub calendar: String,
+}
+
+pub struct Config {
+    pub business: String,
+    pub host: Option<String>,
+    pub event: String,
+    pub minutes: i64,
+    pub tz: Tz,
+    /// No trailing slash.
+    pub public_url: String,
+    /// The host part of `PUBLIC_URL`, used in invite UIDs.
+    pub domain: String,
+    pub modes: Modes,
+    pub schedule: Schedule,
+    pub book_file: PathBuf,
+    pub meet_url: String,
+    pub smtp: Option<Smtp>,
+    pub google: Option<GoogleCfg>,
+    pub bind: SocketAddr,
+    /// `#rrggbb`, lower case.
+    pub accent: String,
+    pub logo_url: String,
+    /// The scheme and host of `LOGO_URL`, for the content security policy.
+    pub logo_origin: String,
+    pub trusted_header: Option<HeaderName>,
+    pub frame_ancestors: String,
+    pub cors: Vec<String>,
+    pub reminder_hours: i64,
+}
+
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The trimmed value of `key`, or `None` if it is unset or blank.
+fn get(l: Lookup, key: &str) -> Option<String> {
+    l(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn named<T>(key: &str, r: Result<T, String>) -> Result<T, String> {
+    r.map_err(|e| format!("{key}: {e}"))
+}
+
+fn int(l: Lookup, key: &str, default: i64, min: i64, max: i64) -> Result<i64, String> {
+    let Some(v) = get(l, key) else {
+        return Ok(default);
+    };
+    let n: i64 = v
+        .parse()
+        .map_err(|_| format!("{key}: {v:?} is not a whole number"))?;
+    if !(min..=max).contains(&n) {
+        return Err(format!("{key}: {n} is outside {min} to {max}"));
+    }
+    Ok(n)
+}
+
+fn parse_modes(spec: &str) -> Result<Modes, String> {
+    let mut m = Modes {
+        video: false,
+        phone: false,
+    };
+    for part in spec
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        match part.to_ascii_lowercase().as_str() {
+            "video" => m.video = true,
+            "phone" => m.phone = true,
+            other => return Err(format!("{other:?} is not video or phone")),
+        }
+    }
+    if !m.video && !m.phone {
+        return Err("needs video, phone, or both".to_owned());
+    }
+    Ok(m)
+}
+
+/// `#2563eb` or `#26e`, returned as `#rrggbb`.
+fn parse_color(s: &str) -> Result<String, String> {
+    let hex = s
+        .strip_prefix('#')
+        .ok_or("must start with # and be a hex colour such as #2563eb")?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("must be a hex colour such as #2563eb".to_owned());
+    }
+    match hex.len() {
+        6 => Ok(format!("#{}", hex.to_ascii_lowercase())),
+        3 => Ok(format!(
+            "#{}",
+            hex.chars()
+                .flat_map(|c| [c, c])
+                .collect::<String>()
+                .to_ascii_lowercase()
+        )),
+        _ => Err("must be a hex colour such as #2563eb".to_owned()),
+    }
+}
+
+/// An `http(s)://host[:port]` origin and nothing more.
+fn check_origin(s: &str) -> Result<(), String> {
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .ok_or_else(|| format!("{s:?} must start with http:// or https://"))?;
+    let ok = !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{s:?} must be just a scheme, host and optional port, like https://example.com"
+        ))
+    }
+}
+
+pub fn parse_cors(spec: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for o in spec
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+    {
+        check_origin(o.trim_end_matches('/'))?;
+        out.push(o.trim_end_matches('/').to_ascii_lowercase());
+    }
+    Ok(out)
+}
+
+/// A space-separated list for the CSP `frame-ancestors` directive.
+pub fn parse_frame_ancestors(spec: &str) -> Result<String, String> {
+    // Some env-file readers strip the quotes, so `none` and `self` are accepted bare.
+    let tokens: Vec<&str> = spec
+        .split_whitespace()
+        .map(|t| match t {
+            "none" => "'none'",
+            "self" => "'self'",
+            other => other,
+        })
+        .collect();
+    if tokens.is_empty() {
+        return Ok("'none'".to_owned());
+    }
+    for t in &tokens {
+        if matches!(*t, "'none'" | "'self'") {
+            continue;
+        }
+        let rest = t
+            .strip_prefix("https://")
+            .or_else(|| t.strip_prefix("http://"))
+            .ok_or_else(|| {
+                format!("{t:?} must be 'none', 'self' or an origin like https://example.com")
+            })?;
+        let host = rest.strip_prefix("*.").unwrap_or(rest);
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+        {
+            return Err(format!(
+                "{t:?} must be 'none', 'self' or an origin like https://example.com"
+            ));
+        }
+    }
+    if tokens.contains(&"'none'") && tokens.len() > 1 {
+        return Err("'none' cannot be combined with other values".to_owned());
+    }
+    Ok(tokens.join(" "))
+}
+
+/// Scheme and host of an absolute http(s) URL, such as `https://img.example.com`.
+fn url_origin(s: &str) -> Result<String, String> {
+    let u = reqwest::Url::parse(s).map_err(|_| format!("{s:?} is not a web address"))?;
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+        return Err("must start with http:// or https://".to_owned());
+    }
+    Ok(u.origin().ascii_serialization())
+}
+
+impl Config {
+    /// Reads the process environment.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup(l: Lookup) -> Result<Self, String> {
+        let business = get(l, "BUSINESS_NAME").unwrap_or_else(|| "My business".to_owned());
+        let host = get(l, "HOST_NAME");
+        let minutes = int(l, "SLOT_MINUTES", 30, 15, 240)?;
+        let event = get(l, "EVENT_NAME").unwrap_or_else(|| format!("{minutes}-minute call"));
+        for (key, v) in [
+            ("BUSINESS_NAME", Some(&business)),
+            ("HOST_NAME", host.as_ref()),
+            ("EVENT_NAME", Some(&event)),
+        ] {
+            if let Some(v) = v
+                && (v.chars().count() > 80 || v.chars().any(char::is_control))
+            {
+                return Err(format!("{key}: must be one line of at most 80 characters"));
+            }
+        }
+        let tz: Tz = match get(l, "TIMEZONE") {
+            None => chrono_tz::UTC,
+            Some(v) => v.parse().map_err(|_| format!("TIMEZONE: {v:?} is not an IANA time zone name such as America/New_York or Europe/London"))?,
+        };
+
+        let public_url = get(l, "PUBLIC_URL").unwrap_or_else(|| "http://localhost:8080".to_owned());
+        let parsed = reqwest::Url::parse(&public_url).map_err(|_| {
+            format!("PUBLIC_URL: {public_url:?} is not a web address, try https://book.example.com")
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("PUBLIC_URL: must start with http:// or https://".to_owned());
+        }
+        if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(
+                "PUBLIC_URL: use the address with no path, like https://book.example.com"
+                    .to_owned(),
+            );
+        }
+        let domain = parsed.host_str().unwrap_or("localhost").to_owned();
+        let public_url = public_url.trim_end_matches('/').to_owned();
+
+        let modes = named(
+            "MODES",
+            parse_modes(&get(l, "MODES").unwrap_or_else(|| "video,phone".to_owned())),
+        )?;
+        let schedule = Schedule {
+            windows: named(
+                "BOOK_HOURS",
+                schedule::parse_hours(
+                    &get(l, "BOOK_HOURS").unwrap_or_else(|| "mon-fri 09:00-17:00".to_owned()),
+                ),
+            )?,
+            blocks: named(
+                "BOOK_BLOCK",
+                schedule::parse_blocks(&get(l, "BOOK_BLOCK").unwrap_or_default()),
+            )?,
+            days_ahead: int(l, "BOOK_DAYS", 21, 1, 365)?,
+            notice: Duration::hours(int(l, "BOOK_NOTICE_HOURS", 12, 0, 24 * 30)?),
+            tz,
+            slot_minutes: minutes,
+            buffer_minutes: int(l, "BUFFER_MINUTES", 0, 0, 240)?,
+            max_per_day: int(l, "MAX_PER_DAY", 0, 0, 1000)? as usize,
+        };
+        let book_file =
+            PathBuf::from(get(l, "BOOK_FILE").unwrap_or_else(|| "/data/bookings.json".to_owned()));
+        let meet_url = get(l, "MEET_URL").unwrap_or_default();
+        if !meet_url.is_empty()
+            && (!meet_url.starts_with("https://")
+                || meet_url
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err("MEET_URL: must be one web address starting with https://".to_owned());
+        }
+
+        let smtp = if get(l, "SMTP_HOST").is_some() {
+            let host = get(l, "SMTP_HOST").unwrap_or_default();
+            let port = int(l, "SMTP_PORT", 587, 1, 65535)? as u16;
+            let auth = match (get(l, "SMTP_USER"), get(l, "SMTP_PASS")) {
+                (Some(u), Some(p)) => Some((u, p)),
+                (None, None) => None,
+                (Some(_), None) => return Err("SMTP_PASS: is not set (SMTP_USER is)".to_owned()),
+                (None, Some(_)) => return Err("SMTP_USER: is not set (SMTP_PASS is)".to_owned()),
+            };
+            let mailbox = |key: &str| -> Result<Mailbox, String> {
+                let v = get(l, key)
+                    .ok_or_else(|| format!("{key}: is not set (needed once SMTP_HOST is set)"))?;
+                v.parse()
+                    .map_err(|_| format!("{key}: {v:?} is not an email address"))
+            };
+            let mut from = mailbox("MAIL_FROM")?;
+            let to = mailbox("MAIL_TO")?;
+            if from.name.is_none() {
+                from.name = Some(business.clone());
+            }
+            Some(Smtp {
+                host,
+                port,
+                auth,
+                from,
+                to,
+            })
+        } else {
+            for key in [
+                "SMTP_PORT",
+                "SMTP_USER",
+                "SMTP_PASS",
+                "MAIL_FROM",
+                "MAIL_TO",
+            ] {
+                if get(l, key).is_some() {
+                    return Err(format!(
+                        "{key}: is set but SMTP_HOST is not, so email would stay off"
+                    ));
+                }
+            }
+            None
+        };
+
+        let google_keys = [
+            "GOOGLE_CLIENT_ID",
+            "GOOGLE_CLIENT_SECRET",
+            "GOOGLE_REFRESH_TOKEN",
+        ];
+        let google = if google_keys.iter().any(|k| get(l, k).is_some()) {
+            let need = |k: &str| {
+                get(l, k).ok_or_else(|| {
+                    format!(
+                        "{k}: is not set (Google needs all three of {})",
+                        google_keys.join(", ")
+                    )
+                })
+            };
+            Some(GoogleCfg {
+                client_id: need("GOOGLE_CLIENT_ID")?,
+                client_secret: need("GOOGLE_CLIENT_SECRET")?,
+                refresh_token: need("GOOGLE_REFRESH_TOKEN")?,
+                calendar: get(l, "GOOGLE_CALENDAR").unwrap_or_else(|| "primary".to_owned()),
+            })
+        } else {
+            None
+        };
+
+        let bind = match get(l, "BIND") {
+            None => SocketAddr::from(([0, 0, 0, 0], 8080)),
+            Some(v) => v
+                .parse()
+                .map_err(|_| format!("BIND: {v:?} is not host:port, like 0.0.0.0:8080"))?,
+        };
+        let accent = named(
+            "ACCENT_COLOR",
+            parse_color(&get(l, "ACCENT_COLOR").unwrap_or_else(|| "#2563eb".to_owned())),
+        )?;
+        let logo_url = get(l, "LOGO_URL").unwrap_or_default();
+        let logo_origin = if logo_url.is_empty() {
+            String::new()
+        } else {
+            if logo_url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+            {
+                return Err("LOGO_URL: must be one plain web address".to_owned());
+            }
+            named("LOGO_URL", url_origin(&logo_url))?
+        };
+        let trusted_header = match get(l, "TRUSTED_PROXY_HEADER") {
+            None => None,
+            Some(v) => Some(
+                HeaderName::from_bytes(v.to_ascii_lowercase().as_bytes()).map_err(|_| {
+                    format!("TRUSTED_PROXY_HEADER: {v:?} is not a header name, try x-real-ip")
+                })?,
+            ),
+        };
+        let frame_ancestors = named(
+            "FRAME_ANCESTORS",
+            parse_frame_ancestors(&get(l, "FRAME_ANCESTORS").unwrap_or_default()),
+        )?;
+        let cors = named(
+            "CORS_ORIGINS",
+            parse_cors(&get(l, "CORS_ORIGINS").unwrap_or_default()),
+        )?;
+        let reminder_hours = int(l, "REMINDER_HOURS", 24, 0, 24 * 7)?;
+
+        Ok(Config {
+            business,
+            host,
+            event,
+            minutes,
+            tz,
+            public_url,
+            domain,
+            modes,
+            schedule,
+            book_file,
+            meet_url,
+            smtp,
+            google,
+            bind,
+            accent,
+            logo_url,
+            logo_origin,
+            trusted_header,
+            frame_ancestors,
+            cors,
+            reminder_hours,
+        })
+    }
+
+    /// The name shown as the person taking the call.
+    pub fn host_label(&self) -> &str {
+        self.host.as_deref().unwrap_or(&self.business)
+    }
+
+    pub fn cancel_url(&self, token: &str) -> String {
+        format!("{}/?cancel={token}", self.public_url)
+    }
+
+    /// The `Content-Security-Policy` header value: the page needs only its own script, style and
+    /// (optionally) one logo origin; `frame-ancestors` says who may embed it.
+    pub fn csp(&self) -> String {
+        let logo = if self.logo_origin.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.logo_origin)
+        };
+        format!(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:{logo}; connect-src 'self'; \
+             form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors {}",
+            self.frame_ancestors
+        )
+    }
+
+    /// `X-Frame-Options` for old browsers, or `None` when embedding is allowed (it cannot list sites).
+    pub fn x_frame_options(&self) -> Option<&'static str> {
+        match self.frame_ancestors.as_str() {
+            "'none'" => Some("DENY"),
+            "'self'" => Some("SAMEORIGIN"),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg(pairs: &[(&str, &str)]) -> Result<Config, String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        Config::from_lookup(&|k| m.get(k).cloned())
+    }
+
+    fn err(pairs: &[(&str, &str)]) -> String {
+        match cfg(pairs) {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error for {pairs:?}"),
+        }
+    }
+
+    #[test]
+    fn defaults_work_with_nothing_set() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(
+            (c.business.as_str(), c.event.as_str(), c.minutes),
+            ("My business", "30-minute call", 30)
+        );
+        assert_eq!(
+            (c.tz, c.public_url.as_str(), c.domain.as_str()),
+            (chrono_tz::UTC, "http://localhost:8080", "localhost")
+        );
+        assert!(c.modes.video && c.modes.phone && c.smtp.is_none() && c.google.is_none());
+        assert_eq!(
+            (
+                c.reminder_hours,
+                c.schedule.buffer_minutes,
+                c.schedule.max_per_day
+            ),
+            (24, 0, 0)
+        );
+        assert_eq!(c.host_label(), "My business");
+        assert_eq!(c.accent, "#2563eb");
+        assert!(c.trusted_header.is_none() && c.cors.is_empty());
+        assert_eq!(c.frame_ancestors, "'none'");
+        assert_eq!(c.cancel_url("abc"), "http://localhost:8080/?cancel=abc");
+    }
+
+    #[test]
+    fn values_are_used() {
+        let c = cfg(&[
+            ("BUSINESS_NAME", "Acme Co"),
+            ("HOST_NAME", "Sam"),
+            ("SLOT_MINUTES", "45"),
+            ("TIMEZONE", "Europe/London"),
+            ("PUBLIC_URL", "https://book.example.com/"),
+            ("MODES", "phone"),
+            ("ACCENT_COLOR", "#ABC"),
+            ("TRUSTED_PROXY_HEADER", "X-Real-IP"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.host_label(), c.event.as_str(), c.minutes),
+            ("Sam", "45-minute call", 45)
+        );
+        assert_eq!(c.public_url, "https://book.example.com");
+        assert_eq!(c.domain, "book.example.com");
+        assert_eq!(c.modes.names(), ["phone"]);
+        assert_eq!(c.accent, "#aabbcc");
+        assert_eq!(c.trusted_header.unwrap().as_str(), "x-real-ip");
+        assert_eq!(c.tz.name(), "Europe/London");
+    }
+
+    #[test]
+    fn bad_values_name_the_variable() {
+        for (pairs, var) in [
+            (vec![("SLOT_MINUTES", "5")], "SLOT_MINUTES"),
+            (vec![("SLOT_MINUTES", "241")], "SLOT_MINUTES"),
+            (vec![("SLOT_MINUTES", "half")], "SLOT_MINUTES"),
+            (vec![("TIMEZONE", "Mars/Base")], "TIMEZONE"),
+            (vec![("MODES", "fax")], "MODES"),
+            (vec![("MODES", " , ")], "MODES"),
+            (vec![("BOOK_HOURS", "mon-fri 17:00-09:00")], "BOOK_HOURS"),
+            (vec![("BOOK_BLOCK", "tomorrow")], "BOOK_BLOCK"),
+            (vec![("BOOK_DAYS", "0")], "BOOK_DAYS"),
+            (vec![("BOOK_NOTICE_HOURS", "-1")], "BOOK_NOTICE_HOURS"),
+            (vec![("BUFFER_MINUTES", "999")], "BUFFER_MINUTES"),
+            (vec![("MAX_PER_DAY", "x")], "MAX_PER_DAY"),
+            (vec![("REMINDER_HOURS", "9999")], "REMINDER_HOURS"),
+            (vec![("PUBLIC_URL", "book.example.com")], "PUBLIC_URL"),
+            (
+                vec![("PUBLIC_URL", "https://example.com/booking")],
+                "PUBLIC_URL",
+            ),
+            (vec![("ACCENT_COLOR", "blue")], "ACCENT_COLOR"),
+            (vec![("ACCENT_COLOR", "#12345")], "ACCENT_COLOR"),
+            (vec![("LOGO_URL", "javascript:alert(1)")], "LOGO_URL"),
+            (
+                vec![("LOGO_URL", "https://x.example/a.png\"onerror=1")],
+                "LOGO_URL",
+            ),
+            (vec![("MEET_URL", "http://meet.example")], "MEET_URL"),
+            (vec![("BIND", "everywhere")], "BIND"),
+            (
+                vec![("TRUSTED_PROXY_HEADER", "not a header")],
+                "TRUSTED_PROXY_HEADER",
+            ),
+            (vec![("FRAME_ANCESTORS", "example.com")], "FRAME_ANCESTORS"),
+            (
+                vec![("FRAME_ANCESTORS", "https://a.example; script-src *")],
+                "FRAME_ANCESTORS",
+            ),
+            (vec![("CORS_ORIGINS", "*")], "CORS_ORIGINS"),
+            (vec![("BUSINESS_NAME", "a\nb")], "BUSINESS_NAME"),
+        ] {
+            let e = err(&pairs);
+            assert!(e.starts_with(&format!("{var}:")), "{pairs:?} -> {e}");
+        }
+    }
+
+    #[test]
+    fn email_settings_are_all_or_nothing() {
+        // MAIL_TO without a host would leave email silently off
+        assert!(err(&[("MAIL_TO", "me@example.com")]).starts_with("MAIL_TO:"));
+        // a host without addresses
+        assert!(err(&[("SMTP_HOST", "smtp.example.com")]).starts_with("MAIL_FROM:"));
+        assert!(
+            err(&[
+                ("SMTP_HOST", "smtp.example.com"),
+                ("MAIL_FROM", "a@example.com")
+            ])
+            .starts_with("MAIL_TO:")
+        );
+        assert!(
+            err(&[
+                ("SMTP_HOST", "h"),
+                ("MAIL_FROM", "a@example.com"),
+                ("MAIL_TO", "b@example.com"),
+                ("SMTP_USER", "u")
+            ])
+            .starts_with("SMTP_PASS:")
+        );
+        assert!(
+            err(&[
+                ("SMTP_HOST", "h"),
+                ("MAIL_FROM", "nope"),
+                ("MAIL_TO", "b@example.com")
+            ])
+            .starts_with("MAIL_FROM:")
+        );
+        assert!(
+            err(&[
+                ("SMTP_HOST", "h"),
+                ("SMTP_PORT", "mail"),
+                ("MAIL_FROM", "a@example.com"),
+                ("MAIL_TO", "b@example.com")
+            ])
+            .starts_with("SMTP_PORT:")
+        );
+        let c = cfg(&[
+            ("SMTP_HOST", "h"),
+            ("SMTP_USER", "u"),
+            ("SMTP_PASS", "p"),
+            ("MAIL_FROM", "a@example.com"),
+            ("MAIL_TO", "b@example.com"),
+            ("BUSINESS_NAME", "Acme"),
+        ])
+        .unwrap();
+        let s = c.smtp.unwrap();
+        assert_eq!(s.port, 587);
+        assert_eq!(s.from.name.as_deref(), Some("Acme"));
+        // an authenticated relay is optional: a local relay needs no login
+        assert!(
+            cfg(&[
+                ("SMTP_HOST", "localhost"),
+                ("SMTP_PORT", "25"),
+                ("MAIL_FROM", "a@example.com"),
+                ("MAIL_TO", "b@example.com")
+            ])
+            .unwrap()
+            .smtp
+            .unwrap()
+            .auth
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn google_needs_all_three() {
+        let e = err(&[("GOOGLE_CLIENT_ID", "x")]);
+        assert!(
+            e.starts_with("GOOGLE_CLIENT_SECRET:") && e.contains("GOOGLE_REFRESH_TOKEN"),
+            "{e}"
+        );
+        let c = cfg(&[
+            ("GOOGLE_CLIENT_ID", "a"),
+            ("GOOGLE_CLIENT_SECRET", "b"),
+            ("GOOGLE_REFRESH_TOKEN", "c"),
+        ])
+        .unwrap();
+        assert_eq!(c.google.unwrap().calendar, "primary");
+    }
+
+    #[test]
+    fn frame_ancestors_and_csp_headers() {
+        let c = cfg(&[]).unwrap();
+        assert!(c.csp().ends_with("frame-ancestors 'none'"));
+        assert_eq!(c.x_frame_options(), Some("DENY"));
+        assert!(
+            c.csp().contains("script-src 'self';")
+                && !c.csp().contains("unsafe-inline")
+                && c.csp().contains("default-src 'self'")
+        );
+        // an allow-list drops X-Frame-Options and lands in the CSP
+        let c = cfg(&[(
+            "FRAME_ANCESTORS",
+            "https://www.example.com https://*.example.org",
+        )])
+        .unwrap();
+        assert!(
+            c.csp()
+                .ends_with("frame-ancestors https://www.example.com https://*.example.org")
+        );
+        assert_eq!(c.x_frame_options(), None);
+        assert!(
+            cfg(&[("FRAME_ANCESTORS", "none")])
+                .unwrap()
+                .csp()
+                .ends_with("frame-ancestors 'none'")
+        );
+        assert_eq!(
+            cfg(&[("FRAME_ANCESTORS", "'self'")])
+                .unwrap()
+                .x_frame_options(),
+            Some("SAMEORIGIN")
+        );
+        assert!(
+            err(&[("FRAME_ANCESTORS", "'none' https://a.example")]).starts_with("FRAME_ANCESTORS:")
+        );
+        // a logo from another site is allowed as an image source and nothing else
+        let c = cfg(&[("LOGO_URL", "https://cdn.example.com/logo.png")]).unwrap();
+        assert!(
+            c.csp()
+                .contains("img-src 'self' data: https://cdn.example.com;")
+        );
+        assert!(!c.csp().contains("logo.png"));
+    }
+
+    #[test]
+    fn cors_origins_are_parsed_strictly() {
+        assert_eq!(
+            parse_cors("https://a.example, http://localhost:3000/").unwrap(),
+            ["https://a.example", "http://localhost:3000"]
+        );
+        assert!(parse_cors("https://a.example/path").is_err());
+        assert!(parse_cors("a.example").is_err());
+    }
+}
