@@ -438,24 +438,26 @@ fn booking_parts(
     mail::invitation(text, ics, "REQUEST")
 }
 
-/// Reads a request body, but only for so long and only up to `MAX_BODY` bytes.
-async fn read_body(app: &App, headers: &HeaderMap, body: Body) -> Result<Bytes, Response> {
+/// Reads a request body, but only for so long and only up to `MAX_BODY` bytes. The error is the status
+/// and the words to answer with.
+async fn read_body(
+    app: &App,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Bytes, (StatusCode, &'static str)> {
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
-    let too_large = || reply(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
+    let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
     if declared.is_some_and(|n| n > MAX_BODY) {
-        return Err(too_large());
+        return Err(too_large);
     }
     match tokio::time::timeout(app.limits.body_read, axum::body::to_bytes(body, MAX_BODY)).await {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) if e.to_string().contains("length limit") => Err(too_large()),
-        Ok(Err(_)) => Err(reply(
-            StatusCode::BAD_REQUEST,
-            "The request could not be read.",
-        )),
-        Err(_) => Err(reply(
+        Ok(Err(e)) if e.to_string().contains("length limit") => Err(too_large),
+        Ok(Err(_)) => Err((StatusCode::BAD_REQUEST, "The request could not be read.")),
+        Err(_) => Err((
             StatusCode::REQUEST_TIMEOUT,
             "The request took too long to arrive.",
         )),
@@ -471,7 +473,7 @@ async fn book_handler(
     let cfg = &app.cfg;
     let body = match read_body(&app, &headers, body).await {
         Ok(b) => b,
-        Err(res) => return res,
+        Err((status, msg)) => return reply(status, msg),
     };
     let Ok(req) = serde_json::from_slice::<booking::Request>(&body) else {
         tracing::info!(outcome = "bad_json", "book");
@@ -769,7 +771,7 @@ async fn cancel_handler(
     let cfg = &app.cfg;
     let body = match read_body(&app, &headers, body).await {
         Ok(b) => b,
-        Err(res) => return res,
+        Err((status, msg)) => return reply(status, msg),
     };
     let Ok(req) = serde_json::from_slice::<CancelRequest>(&body) else {
         return reply(StatusCode::BAD_REQUEST, "The request could not be read.");
