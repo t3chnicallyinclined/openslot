@@ -2,7 +2,7 @@ services:
   openslot:
     build: .
     # Or use the published image instead of building:
-    # image: ghcr.io/OWNER/openslot:latest
+    # image: ghcr.io/t3chnicallyinclined/openslot:latest
     restart: unless-stopped
     ports:
       - "8080:8080"

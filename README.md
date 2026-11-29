@@ -9,7 +9,7 @@ openslot is a "pick a time" booking page that you host yourself. A visitor picks
 You need [Docker](https://docs.docker.com/get-docker/). Then:
 
 ```sh
-docker run -p 8080:8080 -v openslot-data:/data ghcr.io/OWNER/openslot:latest
+docker run -p 8080:8080 -v openslot-data:/data ghcr.io/t3chnicallyinclined/openslot:latest
 ```
 
 Open <http://localhost:8080>. You get a working page with these defaults: weekdays 09:00 to 17:00 UTC, 30-minute calls, video or phone. Bookings are saved in the `openslot-data` volume.
@@ -19,7 +19,7 @@ Without email set up, bookings are saved but nobody is emailed, and the page tel
 To change settings, put them in a file called `.env` (start from [`.env.example`](.env.example), it explains every line) and pass it in:
 
 ```sh
-docker run -p 8080:8080 -v openslot-data:/data --env-file .env ghcr.io/OWNER/openslot:latest
+docker run -p 8080:8080 -v openslot-data:/data --env-file .env ghcr.io/t3chnicallyinclined/openslot:latest
 ```
 
 Or use Docker Compose, which does the same with a named volume:
@@ -111,7 +111,7 @@ There are two ways. With neither, the visitor is told you will send a link befor
    openslot google-auth --client-id YOUR_ID --client-secret YOUR_SECRET
    ```
 
-   (With Docker: `docker run --rm -it --network host ghcr.io/OWNER/openslot google-auth --client-id ... --client-secret ...`. On macOS and Windows Docker Desktop, download the binary instead, because the browser has to reach the program.)
+   (With Docker: `docker run --rm -it --network host ghcr.io/t3chnicallyinclined/openslot google-auth --client-id ... --client-secret ...`. On macOS and Windows Docker Desktop, download the binary instead, because the browser has to reach the program.)
 3. Open the address it prints, sign in, and press Allow. Tick every box: the calendar events permission and the free/busy permission.
 4. It prints three lines. Paste them into `.env`:
 
@@ -185,6 +185,7 @@ Every setting is an environment variable. A bad value stops the program at start
 | `GOOGLE_CALENDAR` | `primary` | Which calendar to use. |
 | `ACCENT_COLOR` | `#2563eb` | Button and highlight colour. |
 | `LOGO_URL` | none | An `https://` image shown at the top of the page. |
+| `HIDE_CREDIT` | `false` | `true` leaves the small "openslot" link off the page. |
 | `BIND` | `0.0.0.0:8080` | Address and port to listen on. |
 | `TRUSTED_PROXY_HEADER` | none | Header that carries the real client address, when behind a proxy. |
 | `FRAME_ANCESTORS` | none (no embedding) | Sites allowed to embed the page, separated by spaces. |
@@ -199,7 +200,7 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
 
 ```json
 {"business":"Acme","host":"Sam","event":"30-minute call","minutes":30,"tz":"America/Chicago",
- "modes":["video","phone"],"accent":"#2563eb","logo":"","email":true}
+ "modes":["video","phone"],"accent":"#2563eb","logo":"","credit":true,"email":true}
 ```
 
 `email` is `false` when SMTP is not set up.

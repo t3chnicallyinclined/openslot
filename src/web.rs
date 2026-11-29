@@ -269,6 +269,7 @@ async fn config_handler(State(app): State<Shared>) -> Response {
             "modes": c.modes.names(),
             "accent": c.accent,
             "logo": c.logo_url,
+            "credit": !c.hide_credit,
             "email": app.mailer.is_some(),
         }))
         .into_response(),

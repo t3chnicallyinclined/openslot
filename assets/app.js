@@ -62,18 +62,64 @@
 
   const post = (path, body) => api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
-  // ---- shared pieces -------------------------------------------------------------------------
-  function header(sub) {
-    const c = state.cfg;
-    return h('div', { class: 'head' },
-      c.logo ? h('img', { src: c.logo, alt: '' }) : null,
-      h('div', {},
-        h('h1', {}, c.event),
-        h('p', {}, sub || `${c.host}, ${c.minutes} minutes`)));
+  // ---- icons (drawn with DOM calls: the page allows no inline markup from strings) -------------
+  const ICONS = {
+    clock: ['M12 7v5l3 2', 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z'],
+    user: ['M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M4 20c1.2-3.4 4.3-5 8-5s6.800 1.600 8 5'],
+    video: ['M3.500 7.500h10a1.500 1.500 0 0 1 1.500 1.500v6a1.500 1.500 0 0 1-1.500 1.500h-10A1.500 1.500 0 0 1 2 15V9a1.500 1.500 0 0 1 1.500-1.500z', 'M15 11l6-3.500v9L15 13'],
+    phone: ['M6.500 3.500h3l1.500 4-2 1.500a11 11 0 0 0 5 5l1.500-2 4 1.500v3a2 2 0 0 1-2.200 2A16 16 0 0 1 4.500 5.700a2 2 0 0 1 2-2.200z'],
+    globe: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M3 12h18', 'M12 3c2.500 2.600 3.800 5.600 3.800 9s-1.300 6.400-3.800 9c-2.500-2.600-3.800-5.600-3.800-9S9.500 5.600 12 3z'],
+    left: ['M14.500 6l-6 6 6 6'],
+    right: ['M9.500 6l6 6-6 6'],
+  };
+
+  function icon(name, size) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size || 18));
+    svg.setAttribute('height', String(size || 18));
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'ico');
+    for (const d of ICONS[name]) {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', d);
+      p.setAttribute('fill', 'none');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '1.7');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+      svg.append(p);
+    }
+    return svg;
   }
 
-  function card(sub, ...body) {
-    return h('section', { class: 'card', 'aria-label': state.cfg.business }, header(sub), h('div', { class: 'body' }, ...body));
+  const zoneName = (z) => z.replace(/_/g, ' ');
+
+  // ---- shared pieces -------------------------------------------------------------------------
+  // The left panel: who the call is with and what it is.
+  function about() {
+    const c = state.cfg;
+    const modes = c.modes.length > 1 ? 'Video or phone call' : (c.modes[0] === 'video' ? 'Video call' : 'Phone call');
+    const row = (name, text) => h('li', {}, icon(name), h('span', {}, text));
+    return h('aside', { class: 'about' },
+      c.logo ? h('img', { class: 'logo', src: c.logo, alt: '' }) : null,
+      h('p', { class: 'biz' }, c.business),
+      h('h1', {}, c.event),
+      h('ul', { class: 'facts' },
+        row('clock', `${c.minutes} minutes`),
+        c.host && c.host !== c.business ? row('user', `With ${c.host}`) : null,
+        row(c.modes[0] === 'phone' ? 'phone' : 'video', modes),
+        state.picked ? null : row('globe', zoneName(state.zone))));
+  }
+
+  function card(_sub, ...body) {
+    const c = state.cfg;
+    const credit = c.credit === false ? null : h('p', { class: 'credit' },
+      h('a', { href: 'https://github.com/t3chnicallyinclined/openslot', target: '_blank', rel: 'noopener noreferrer' }, 'Runs on openslot'));
+    return h('div', {},
+      h('section', { class: 'card', 'aria-label': c.business }, about(), h('div', { class: 'body' }, ...body)),
+      credit);
   }
 
   function setupNotice() {
@@ -132,26 +178,28 @@
     }
 
     const monthbar = h('div', { class: 'monthbar' },
-      h('button', { type: 'button', class: 'icon', 'aria-label': 'Previous month', disabled: state.month <= first, onclick: () => { state.month = shiftMonth(state.month, -1); pickerView(); } }, '‹'),
+      h('button', { type: 'button', class: 'icon', 'aria-label': 'Previous month', disabled: state.month <= first, onclick: () => { state.month = shiftMonth(state.month, -1); pickerView(); } }, icon('left')),
       h('strong', { 'aria-live': 'polite' }, monthLabel(state.month)),
-      h('button', { type: 'button', class: 'icon', 'aria-label': 'Next month', disabled: state.month >= last, onclick: () => { state.month = shiftMonth(state.month, 1); pickerView(); } }, '›'));
+      h('button', { type: 'button', class: 'icon', 'aria-label': 'Next month', disabled: state.month >= last, onclick: () => { state.month = shiftMonth(state.month, 1); pickerView(); } }, icon('right')));
 
     const times = h('div', { class: 'times', id: 'times', tabindex: '-1', role: 'group', 'aria-label': 'Available times' });
     if (state.day) {
       const when = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'UTC' }).format(new Date(state.day + 'T00:00:00Z'));
       times.append(h('h3', {}, when));
+      const list = h('div', { class: 'time-list' });
       for (const s of days.get(state.day)) {
-        times.append(h('button', { type: 'button', class: 'time', onclick: () => { state.picked = s; formView(); } }, timeOf(s)));
+        list.append(h('button', { type: 'button', class: 'time', onclick: () => { state.picked = s; formView(); } }, timeOf(s)));
       }
+      times.append(list);
     } else {
       times.append(h('p', { class: 'empty' }, 'Pick a highlighted day to see the times.'));
     }
 
     const other = state.zone === state.hostZone ? state.visitorZone : state.hostZone;
     const tz = h('p', { class: 'tzline' },
-      `Times shown in ${state.zone.replace(/_/g, ' ')}. `,
+      `Times shown in ${zoneName(state.zone)}. `,
       other && other !== state.zone ? h('button', { type: 'button', class: 'link', onclick: () => { state.zone = other; state.day = ''; state.month = ''; pickerView(); } },
-        other === state.hostZone ? `Show ${state.cfg.host}'s time (${state.hostZone.replace(/_/g, ' ')})` : 'Show my time zone') : null);
+        other === state.hostZone ? `Show ${state.cfg.host}'s time (${zoneName(state.hostZone)})` : 'Show my time zone') : null);
 
     show(card(null,
       setupNotice(),
@@ -165,7 +213,7 @@
     const c = state.cfg;
     const v = values || {};
     const modes = c.modes;
-    let mode = v.mode || (modes.length === 1 ? modes[0] : '');
+    let mode = v.mode || modes[0];
     const phoneWrap = h('div', { class: 'field', hidden: mode !== 'phone' },
       h('label', { for: 'phone' }, 'Phone number'),
       h('input', { type: 'tel', id: 'phone', name: 'phone', autocomplete: 'tel', value: v.phone || '', maxlength: '40' }));
@@ -217,12 +265,12 @@
         h('textarea', { id: 'note', name: 'note', maxlength: '1000' }, v.note || '')),
       h('div', { class: 'trap', 'aria-hidden': 'true' }, h('label', { for: 'website' }, 'Leave this empty'),
         h('input', { type: 'text', id: 'website', name: 'website', tabindex: '-1', autocomplete: 'off' })),
-      h('div', { class: 'actions' }, submit, h('button', { type: 'button', class: 'btn quiet', onclick: () => pickerView() }, 'Back')));
+      h('div', { class: 'actions' }, submit));
     setMode(mode);
 
     show(card(null,
-      h('div', { class: 'summary' }, h('div', {}, h('b', {}, longOf(state.picked)), h('span', {}, `${c.minutes} minutes, ${state.zone.replace(/_/g, ' ')}`)),
-        h('button', { type: 'button', class: 'link', onclick: () => pickerView() }, 'Change')),
+      h('div', { class: 'summary' }, h('div', {}, h('b', {}, longOf(state.picked)), h('span', {}, `${c.minutes} minutes, ${zoneName(state.zone)}`)),
+        h('button', { type: 'button', class: 'link', onclick: () => { state.picked = ''; pickerView(); } }, 'Change time')),
       err, form));
   }
 
@@ -269,7 +317,7 @@
         show(card('Cancelled', h('div', { class: 'done' },
           h('h2', { tabindex: '-1', 'data-focus': true }, 'Your call is cancelled'),
           h('p', {}, r.data.when),
-          h('p', { class: 'hint' }, 'The slot is open again, and you will get an email to confirm.'),
+          h('p', { class: 'hint' }, c.email ? 'The slot is open again, and you will get an email to confirm.' : 'The slot is open again.'),
           h('p', {}, h('button', { type: 'button', class: 'btn', onclick: () => { location.href = location.pathname; } }, 'Pick another time')))));
       } else {
         go.disabled = false;

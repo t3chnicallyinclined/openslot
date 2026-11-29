@@ -66,6 +66,8 @@ pub struct Config {
     /// `#rrggbb`, lower case.
     pub accent: String,
     pub logo_url: String,
+    /// `HIDE_CREDIT`: leave the small "openslot" link off the page.
+    pub hide_credit: bool,
     /// The scheme and host of `LOGO_URL`, for the content security policy.
     pub logo_origin: String,
     pub trusted_header: Option<HeaderName>,
@@ -381,6 +383,15 @@ impl Config {
             parse_color(&get(l, "ACCENT_COLOR").unwrap_or_else(|| "#2563eb".to_owned())),
         )?;
         let logo_url = get(l, "LOGO_URL").unwrap_or_default();
+        let hide_credit = match get(l, "HIDE_CREDIT")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "0" | "false" | "no" => false,
+            "1" | "true" | "yes" => true,
+            _ => return Err("HIDE_CREDIT: use true or false".to_owned()),
+        };
         let logo_origin = if logo_url.is_empty() {
             String::new()
         } else {
@@ -427,6 +438,7 @@ impl Config {
             bind,
             accent,
             logo_url,
+            hide_credit,
             logo_origin,
             trusted_header,
             frame_ancestors,
