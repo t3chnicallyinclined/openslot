@@ -52,6 +52,8 @@ pub fn plausible_email(email: &str) -> bool {
         return false;
     };
     !local.is_empty()
+        // quoted local parts are legal but let one person write the same inbox many ways: refused
+        && !local.contains('"')
         && !domain.contains('@')
         && !email.chars().any(|c| c.is_whitespace() || c.is_control())
         && domain.contains('.')
@@ -443,7 +445,17 @@ mod tests {
             assert!(plausible_email(good), "{good}");
         }
         for bad in [
-            "", "a", "a@b", "@b.co", "a@@b.co", "a b@c.co", "a@b..co", "a@.b.co", "a@b.co.",
+            "\"victim\"@b.co",
+            "a\"@b.co",
+            "",
+            "a",
+            "a@b",
+            "@b.co",
+            "a@@b.co",
+            "a b@c.co",
+            "a@b..co",
+            "a@.b.co",
+            "a@b.co.",
         ] {
             assert!(!plausible_email(bad), "{bad}");
         }

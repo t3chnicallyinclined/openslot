@@ -2,7 +2,7 @@
 //!
 //! A bad value stops the program with a message that names the variable. Nothing here prints a secret.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use axum::http::HeaderName;
@@ -71,9 +71,55 @@ pub struct Config {
     /// The scheme and host of `LOGO_URL`, for the content security policy.
     pub logo_origin: String,
     pub trusted_header: Option<HeaderName>,
+    /// Extra peers (besides loopback and private addresses) allowed to set `TRUSTED_PROXY_HEADER`.
+    pub trusted_proxies: Vec<Cidr>,
+    /// Most new bookings per hour, all visitors together. 0 = no ceiling.
+    pub max_bookings_per_hour: usize,
     pub frame_ancestors: String,
     pub cors: Vec<String>,
     pub reminder_hours: i64,
+}
+
+/// A network such as `10.0.0.0/8` or `fd00::/8`; a bare address is a network of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        let (a, b) = match (self.addr, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u128::from(u32::from(a)), u128::from(u32::from(b))),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b)),
+            _ => return false,
+        };
+        let bits = if self.addr.is_ipv4() { 32 } else { 128 };
+        let shift = bits - u32::from(self.prefix);
+        shift >= 128 || (a >> shift) == (b >> shift)
+    }
+}
+
+fn parse_cidrs(spec: &str) -> Result<Vec<Cidr>, String> {
+    spec.split([',', ' '])
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| {
+            let bad = || format!("{c:?} is not an address or network like 10.0.0.0/8");
+            let (a, p) = c.split_once('/').map_or((c, None), |(a, p)| (a, Some(p)));
+            let addr: IpAddr = a.parse().map_err(|_| bad())?;
+            let max: u8 = if addr.is_ipv4() { 32 } else { 128 };
+            let prefix = match p {
+                None => max,
+                Some(p) => p.parse::<u8>().map_err(|_| bad())?,
+            };
+            if prefix > max {
+                return Err(bad());
+            }
+            Ok(Cidr { addr, prefix })
+        })
+        .collect()
 }
 
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -411,6 +457,11 @@ impl Config {
                 })?,
             ),
         };
+        let trusted_proxies = named(
+            "TRUSTED_PROXIES",
+            parse_cidrs(&get(l, "TRUSTED_PROXIES").unwrap_or_default()),
+        )?;
+        let max_bookings_per_hour = int(l, "MAX_BOOKINGS_PER_HOUR", 20, 0, 10_000)? as usize;
         let frame_ancestors = named(
             "FRAME_ANCESTORS",
             parse_frame_ancestors(&get(l, "FRAME_ANCESTORS").unwrap_or_default()),
@@ -441,6 +492,8 @@ impl Config {
             hide_credit,
             logo_origin,
             trusted_header,
+            trusted_proxies,
+            max_bookings_per_hour,
             frame_ancestors,
             cors,
             reminder_hours,
@@ -736,5 +789,56 @@ mod tests {
         );
         assert!(parse_cors("https://a.example/path").is_err());
         assert!(parse_cors("a.example").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn networks_match_by_prefix() {
+        let c = parse_cidrs("203.0.113.0/24, 2001:db8::/32 198.51.100.7").unwrap();
+        assert!(c[0].contains(ip("203.0.113.200")) && !c[0].contains(ip("203.0.114.1")));
+        assert!(c[1].contains(ip("2001:db8:ffff::1")) && !c[1].contains(ip("2001:db9::1")));
+        assert!(c[2].contains(ip("198.51.100.7")) && !c[2].contains(ip("198.51.100.8")));
+        // an IPv4 peer shown as an IPv6-mapped address still matches
+        assert!(c[0].contains(ip("::ffff:203.0.113.5")));
+        assert!(!c[0].contains(ip("2001:db8::1")));
+        assert!(parse_cidrs("0.0.0.0/0").unwrap()[0].contains(ip("8.8.8.8")));
+        for bad in ["nope", "10.0.0.0/33", "10.0.0.0/x", "::/129"] {
+            assert!(parse_cidrs(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn new_settings_have_defaults_and_errors_name_them() {
+        let none = |_: &str| None;
+        let c = Config::from_lookup(&none).ok().unwrap();
+        assert_eq!(c.max_bookings_per_hour, 20);
+        assert!(c.trusted_proxies.is_empty());
+        let m: std::collections::HashMap<&str, &str> = [
+            ("MAX_BOOKINGS_PER_HOUR", "0"),
+            ("TRUSTED_PROXIES", "10.1.0.0/16"),
+        ]
+        .into();
+        let c = Config::from_lookup(&|k| m.get(k).map(|v| (*v).to_owned()))
+            .ok()
+            .unwrap();
+        assert_eq!((c.max_bookings_per_hour, c.trusted_proxies.len()), (0, 1));
+        let m: std::collections::HashMap<&str, &str> = [("TRUSTED_PROXIES", "lan")].into();
+        let e = Config::from_lookup(&|k| m.get(k).map(|v| (*v).to_owned()))
+            .err()
+            .unwrap();
+        assert!(e.starts_with("TRUSTED_PROXIES:"), "{e}");
+        let m: std::collections::HashMap<&str, &str> = [("MAX_BOOKINGS_PER_HOUR", "-1")].into();
+        let e = Config::from_lookup(&|k| m.get(k).map(|v| (*v).to_owned()))
+            .err()
+            .unwrap();
+        assert!(e.starts_with("MAX_BOOKINGS_PER_HOUR:"), "{e}");
     }
 }

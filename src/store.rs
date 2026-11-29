@@ -49,6 +49,25 @@ pub struct Taken {
     list: Vec<Booked>,
 }
 
+/// How long a finished call stays in the file.
+const RETAIN_SECS: i64 = 7 * 86_400;
+
+/// The address reduced to the inbox it reaches, for the one-upcoming-call check only (never for sending):
+/// lower case, quotes and a `+tag` removed, and for Gmail the dots dropped and `googlemail.com` read as
+/// `gmail.com`.
+pub fn canonical_email(email: &str) -> String {
+    let e = email.trim().replace('"', "").to_lowercase();
+    let Some((local, domain)) = e.rsplit_once('@') else {
+        return e;
+    };
+    let local = local.split('+').next().unwrap_or(local);
+    if matches!(domain, "gmail.com" | "googlemail.com") {
+        format!("{}@gmail.com", local.replace('.', ""))
+    } else {
+        format!("{local}@{domain}")
+    }
+}
+
 /// Compares two secrets without stopping at the first difference.
 pub fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -97,11 +116,38 @@ impl Taken {
         self.list.iter().filter(|b| b.start > now).count()
     }
 
-    /// An upcoming call already booked with this email.
+    /// An upcoming call already booked by this person. Addresses that reach the same inbox (`+tag`, dots
+    /// and the googlemail spelling for Gmail) count as the same person.
     pub fn has_upcoming(&self, email: &str, now: i64) -> bool {
+        let who = canonical_email(email);
         self.list
             .iter()
-            .any(|b| b.start > now && b.email.eq_ignore_ascii_case(email))
+            .any(|b| b.start > now && canonical_email(&b.email) == who)
+    }
+
+    /// Drops calls more than a week past. Returns whether anything was removed (and the file rewritten).
+    pub fn prune(&mut self, now: i64) -> bool {
+        let before = self.list.len();
+        self.list.retain(|b| b.start > now - RETAIN_SECS);
+        if self.list.len() == before {
+            return false;
+        }
+        if let Err(e) = self.save() {
+            tracing::error!(error = %e, outcome = "persist_failed", "prune");
+        }
+        true
+    }
+
+    /// Changes one booking in place (found by its token) and saves. False if it is gone.
+    pub fn update(&mut self, token: &str, f: impl FnOnce(&mut Booked)) -> bool {
+        let Some(b) = self.list.iter_mut().find(|b| ct_eq(&b.token, token)) else {
+            return false;
+        };
+        f(b);
+        if let Err(e) = self.save() {
+            tracing::error!(error = %e, outcome = "persist_failed", "update");
+        }
+        true
     }
 
     fn save(&self) -> std::io::Result<()> {
@@ -123,7 +169,7 @@ impl Taken {
 
     pub fn add(&mut self, booked: Booked, now: i64) -> std::io::Result<()> {
         // Calls more than a week past are dropped: nothing older needs to be remembered.
-        self.list.retain(|b| b.start > now - 7 * 86_400);
+        self.list.retain(|b| b.start > now - RETAIN_SECS);
         self.list.push(Booked {
             email: booked.email.to_ascii_lowercase(),
             ..booked
@@ -172,14 +218,10 @@ impl Taken {
             .collect()
     }
 
-    /// Records (or undoes) that a reminder went out, so a restart does not send it again.
-    pub fn set_reminded(&mut self, token: &str, value: bool) {
-        if let Some(b) = self.list.iter_mut().find(|b| ct_eq(&b.token, token)) {
-            b.reminded = value;
-            if let Err(e) = self.save() {
-                tracing::error!(error = %e, outcome = "persist_failed", "reminder");
-            }
-        }
+    /// Records that a reminder is being sent, so a restart does not send it again. False if the booking
+    /// is gone (cancelled meanwhile): then there is nothing to remind.
+    pub fn set_reminded(&mut self, token: &str, value: bool) -> bool {
+        self.update(token, |b| b.reminded = value)
     }
 }
 
@@ -345,5 +387,115 @@ pub mod tests_support {
             phone: String::new(),
             note: String::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::tests_support::booked;
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("openslot-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn one_inbox_is_one_person() {
+        assert_eq!(canonical_email("Victim+1@Gmail.com"), "victim@gmail.com");
+        assert_eq!(
+            canonical_email("v.i.c.t.i.m@googlemail.com"),
+            "victim@gmail.com"
+        );
+        assert_eq!(
+            canonical_email("\"victim\"+x@gmail.com"),
+            "victim@gmail.com"
+        );
+        // other providers: dots matter, tags do not
+        assert_eq!(canonical_email("a.b+c@example.org"), "a.b@example.org");
+        assert_ne!(
+            canonical_email("a.b@example.org"),
+            canonical_email("ab@example.org")
+        );
+        // gmail look-alikes are not gmail
+        assert_ne!(
+            canonical_email("a.b@gmail.com.example"),
+            canonical_email("ab@gmail.com.example")
+        );
+
+        let d = dir("canon");
+        let mut t = Taken::load(d.join("b.json")).unwrap();
+        let now = 1_000_000;
+        t.add(
+            Booked {
+                start: now + 3600,
+                email: "victim+1@gmail.com".into(),
+                ..booked()
+            },
+            now,
+        )
+        .unwrap();
+        for same in [
+            "v.ictim@gmail.com",
+            "VICTIM@googlemail.com",
+            "victim+spam@gmail.com",
+            "vic.tim+9@googlemail.com",
+        ] {
+            assert!(t.has_upcoming(same, now), "{same}");
+        }
+        assert!(
+            !t.has_upcoming("victim2@gmail.com", now) && !t.has_upcoming("victim@example.com", now)
+        );
+        // a finished call does not block
+        assert!(!t.has_upcoming("victim@gmail.com", now + 7200));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn the_background_prune_removes_old_calls_and_saves() {
+        let d = dir("prune");
+        let path = d.join("b.json");
+        let mut t = Taken::load(path.clone()).unwrap();
+        let now = 50_000_000;
+        let old = Booked {
+            start: now - 8 * 86_400,
+            token: "a".repeat(32),
+            ..booked()
+        };
+        let recent = Booked {
+            start: now - 86_400,
+            token: "b".repeat(32),
+            ..booked()
+        };
+        // both go in while they are still fresh, so add() itself prunes nothing
+        t.add(old, now - 9 * 86_400).unwrap();
+        t.add(recent, now - 9 * 86_400).unwrap();
+        assert_eq!(t.starts().len(), 2);
+        assert!(t.prune(now));
+        assert_eq!(t.starts(), vec![now - 86_400]);
+        assert_eq!(
+            Taken::load(path).unwrap().starts().len(),
+            1,
+            "the file was rewritten"
+        );
+        assert!(!t.prune(now), "nothing more to remove, no rewrite");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_reminder_is_not_marked_for_a_booking_that_is_gone() {
+        let d = dir("gone");
+        let mut t = Taken::load(d.join("b.json")).unwrap();
+        let now = 1_000_000;
+        let b = Booked {
+            start: now + 3600,
+            ..booked()
+        };
+        let token = b.token.clone();
+        t.add(b, now).unwrap();
+        assert!(t.cancel(&token, now).is_some());
+        assert!(!t.set_reminded(&token, true));
+        std::fs::remove_dir_all(d).ok();
     }
 }

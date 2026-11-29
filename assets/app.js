@@ -355,7 +355,12 @@
     document.title = `${cfg.data.event} with ${cfg.data.host}`;
 
     const token = new URLSearchParams(location.search).get('cancel');
-    if (token) { await cancelView(token); return; }
+    if (token) {
+      // the secret does not stay in the address bar, history or a shared screenshot
+      try { history.replaceState(null, '', location.pathname); } catch { /* keep the page working */ }
+      await cancelView(token);
+      return;
+    }
     const status = await loadSlots();
     if (status === 429) { show(card(null, h('p', { class: 'error', role: 'alert' }, 'Too many requests. Please wait a moment and reload.'))); return; }
     pickerView(status === 200 ? '' : 'Times could not be loaded. Please reload.');

@@ -109,24 +109,17 @@ async fn serve() -> ExitCode {
 
     let bind = cfg.bind;
     let (tz, public) = (cfg.tz.name(), cfg.public_url.clone());
-    let app = match web::App::new(cfg, mailer, google, taken) {
+    let app = match web::App::new(cfg, mailer, google, taken, web::Limits::default()) {
         Ok(a) => a,
         Err(e) => return config_error(&e),
     };
     app.spawn_background();
-    let router = web::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(e) => return config_error(&format!("BIND: cannot listen on {bind}: {e}")),
     };
     tracing::info!(%bind, timezone = tz, public_url = %public, "listening");
-    if let Err(e) = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
-        .await
-    {
-        tracing::error!(error = %e, "server stopped");
-        return ExitCode::FAILURE;
-    }
+    web::serve(listener, app, shutdown()).await;
     ExitCode::SUCCESS
 }
 

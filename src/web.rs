@@ -6,17 +6,23 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::Extension;
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use lettre::message::{Mailbox, MultiPart};
 use lettre::{Address, Message};
 use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
+use tower_http::timeout::TimeoutLayer;
 
 use crate::booking::{self, Booking, Voice};
 use crate::config::Config;
@@ -27,6 +33,36 @@ use crate::mail::{self, Mailer};
 use crate::store::{self, Booked, Taken};
 
 const MAX_BODY: usize = 16 * 1024;
+
+/// Time and size bounds on connections and requests, so a slow or greedy client cannot hold the server.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// A client must finish sending the request line and headers within this long.
+    pub header_read: Duration,
+    /// A client must finish sending a request body within this long.
+    pub body_read: Duration,
+    /// No request may take longer than this in all, including mail and Google calls.
+    pub request: Duration,
+    /// Requests handled at once; further ones wait.
+    pub in_flight: usize,
+    /// Open connections; further ones wait to be accepted.
+    pub connections: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            header_read: Duration::from_secs(10),
+            body_read: Duration::from_secs(10),
+            request: Duration::from_secs(90),
+            in_flight: 128,
+            connections: 512,
+        }
+    }
+}
+
+/// Stands for "everyone" in the site-wide booking ceiling.
+const SITE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 /// Booking attempts (including ones that find the slot gone) per address per hour.
 const BOOKINGS_PER_HOUR: usize = 6;
 /// Slot list reads per address per minute: far more than a person, far less than a scraper.
@@ -49,6 +85,9 @@ pub struct App {
     book_limiter: Limiter,
     slots_limiter: Limiter,
     cancel_limiter: Limiter,
+    /// New bookings per hour across all visitors (`MAX_BOOKINGS_PER_HOUR`).
+    site_limiter: Limiter,
+    pub limits: Limits,
     css: String,
     headers: Vec<(HeaderName, HeaderValue)>,
 }
@@ -98,6 +137,7 @@ impl App {
         mailer: Option<Mailer>,
         google: Option<Google>,
         taken: Taken,
+        limits: Limits,
     ) -> Result<Shared, String> {
         let headers = security_headers(&cfg)?;
         let css = format!(
@@ -105,7 +145,10 @@ impl App {
             cfg.accent,
             ink_for(&cfg.accent)
         );
+        let site_max = cfg.max_bookings_per_hour;
         Ok(Arc::new(App {
+            site_limiter: Limiter::new(site_max.max(1), Duration::from_secs(3600)),
+            limits,
             cfg,
             mailer,
             google,
@@ -145,7 +188,7 @@ impl App {
             let mut n = 0u32;
             loop {
                 tick.tick().await;
-                send_due_reminders(&app).await;
+                background_tick(&app).await;
                 n += 1;
                 if n.is_multiple_of(10) {
                     app.book_limiter.prune();
@@ -155,6 +198,12 @@ impl App {
             }
         });
     }
+}
+
+/// The once-a-minute chores: forget calls more than a week past (and rewrite the file), send reminders.
+pub async fn background_tick(app: &App) {
+    app.taken().prune(Utc::now().timestamp());
+    send_due_reminders(app).await;
 }
 
 pub fn router(app: Shared) -> Router {
@@ -179,9 +228,56 @@ pub fn router(app: Shared) -> Router {
         .route("/api/book", post(book_handler))
         .route("/api/cancel", post(cancel_handler))
         .route("/healthz", get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(app.clone(), finish))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(
+            app.limits.in_flight,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            app.limits.request,
+        ))
         .with_state(app)
+}
+
+/// Serves `app` on `listener` until `shutdown` completes. Unlike `axum::serve` this sets a header read
+/// timeout (slow-header clients are dropped), caps open connections, and speaks HTTP/1.1 only.
+pub async fn serve(listener: TcpListener, app: Shared, shutdown: impl Future<Output = ()>) {
+    let limits = app.limits;
+    let router = router(app);
+    let permits = Arc::new(Semaphore::new(limits.connections));
+    tokio::pin!(shutdown);
+    loop {
+        let permit = tokio::select! {
+            p = permits.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+            () = &mut shutdown => break,
+        };
+        let (sock, addr) = tokio::select! {
+            r = listener.accept() => match r {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            () = &mut shutdown => break,
+        };
+        let svc = router.clone().layer(Extension(ConnectInfo(addr)));
+        tokio::spawn(async move {
+            let _permit = permit;
+            let hyper_svc =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    svc.clone().oneshot(req)
+                });
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(limits.header_read)
+                .serve_connection(TokioIo::new(sock), hyper_svc);
+            if let Err(e) = conn.await {
+                tracing::debug!(error = %e, "connection ended");
+            }
+        });
+    }
 }
 
 fn asset(content_type: &'static str, body: String) -> Response {
@@ -194,6 +290,7 @@ fn asset(content_type: &'static str, body: String) -> Response {
 
 /// Adds the security headers and, for listed origins, the CORS headers; answers their preflights.
 async fn finish(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -206,6 +303,11 @@ async fn finish(State(app): State<Shared>, req: Request, next: Next) -> Response
     } else {
         next.run(req).await
     };
+    if is_api {
+        // answers about who is booked when must never be kept by a cache
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     if let Some(origin) = allowed.and_then(|o| HeaderValue::from_str(&o).ok()) {
         let h = res.headers_mut();
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
@@ -231,16 +333,33 @@ async fn finish(State(app): State<Shared>, req: Request, next: Next) -> Response
     res
 }
 
-/// The client address. A forwarded header is believed only when `TRUSTED_PROXY_HEADER` names it (the last
-/// entry is used, the one the nearest proxy added); otherwise it is the socket peer.
+/// Whether `peer` may be believed about who the client is: it is on this machine or this private network
+/// (where a reverse proxy normally sits), or inside `TRUSTED_PROXIES`.
+pub fn is_trusted_peer(cfg: &Config, peer: IpAddr) -> bool {
+    let peer = peer.to_canonical();
+    let private = match peer {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    };
+    private || cfg.trusted_proxies.iter().any(|c| c.contains(peer))
+}
+
+/// The client address. A forwarded header is believed only when `TRUSTED_PROXY_HEADER` names it AND the
+/// socket peer is a trusted proxy (see `is_trusted_peer`); then the last entry is used, the one the
+/// nearest proxy added. Otherwise it is the socket peer, whatever the header says.
 pub fn client_ip(cfg: &Config, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    cfg.trusted_header
-        .as_ref()
-        .and_then(|name| headers.get(name))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| peer.ip())
+    let peer = peer.ip().to_canonical();
+    if let Some(name) = &cfg.trusted_header
+        && is_trusted_peer(cfg, peer)
+        && let Some(ip) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return ip;
+    }
+    peer
 }
 
 fn reply(status: StatusCode, msg: &str) -> Response {
@@ -319,13 +438,41 @@ fn booking_parts(
     mail::invitation(text, ics, "REQUEST")
 }
 
+/// Reads a request body, but only for so long and only up to `MAX_BODY` bytes.
+async fn read_body(app: &App, headers: &HeaderMap, body: Body) -> Result<Bytes, Response> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    let too_large = || reply(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
+    if declared.is_some_and(|n| n > MAX_BODY) {
+        return Err(too_large());
+    }
+    match tokio::time::timeout(app.limits.body_read, axum::body::to_bytes(body, MAX_BODY)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) if e.to_string().contains("length limit") => Err(too_large()),
+        Ok(Err(_)) => Err(reply(
+            StatusCode::BAD_REQUEST,
+            "The request could not be read.",
+        )),
+        Err(_) => Err(reply(
+            StatusCode::REQUEST_TIMEOUT,
+            "The request took too long to arrive.",
+        )),
+    }
+}
+
 async fn book_handler(
     State(app): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let cfg = &app.cfg;
+    let body = match read_body(&app, &headers, body).await {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
     let Ok(req) = serde_json::from_slice::<booking::Request>(&body) else {
         tracing::info!(outcome = "bad_json", "book");
         return reply(StatusCode::BAD_REQUEST, "The form could not be read.");
@@ -371,8 +518,11 @@ async fn book_handler(
         return gone();
     }
 
-    let _one_at_a_time = app.book_lock.lock().await;
-    // Look again now that no one else can be booking: the slot may have just gone, and Google is asked
+    // One booking is decided at a time, but only the deciding is done under the lock: the slot is
+    // reserved (written to the file) before the lock is released, and the Google and SMTP calls that
+    // follow happen outside it, so a slow mail server cannot stall other visitors.
+    let one_at_a_time = app.book_lock.lock().await;
+    // Look again now that no one else can be deciding: the slot may have just gone, and Google is asked
     // afresh about this one slot.
     let busy_now = match &app.google {
         Some(g) => g
@@ -406,6 +556,13 @@ async fn book_handler(
             "You already have a call booked. Use the link in its confirmation email to change it.",
         );
     }
+    if cfg.max_bookings_per_hour > 0 && !app.site_limiter.has_room(SITE) {
+        tracing::warn!(outcome = "site_ceiling", "book");
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Booking is very busy right now. Please try again later.",
+        );
+    }
 
     let Ok(token) = store::new_token() else {
         tracing::error!(outcome = "no_random", "book");
@@ -423,6 +580,38 @@ async fn book_handler(
         cfg.domain
     );
     let voice = Voice { cfg };
+
+    // Reserve the slot. With no email and no Google there is nowhere to send the phone number or note,
+    // so the file keeps them.
+    let keep = app.mailer.is_none() && app.google.is_none();
+    let booked = Booked {
+        start,
+        email: b.email.clone(),
+        name: b.name.clone(),
+        token: token.clone(),
+        event: String::new(),
+        // only an emailed invitation needs its id kept, to withdraw it on cancel
+        uid: if app.mailer.is_none() {
+            String::new()
+        } else {
+            uid.clone()
+        },
+        zone: b.zone.name().to_owned(),
+        // booked inside the reminder window (or reminders are off): nothing to remind
+        reminded: app.mailer.is_none()
+            || cfg.reminder_hours == 0
+            || start - now.timestamp() <= cfg.reminder_hours * 3600,
+        phone_call: b.phone_call,
+        meet: b.meet.clone(),
+        phone: if keep { b.phone.clone() } else { String::new() },
+        note: if keep { b.note.clone() } else { String::new() },
+    };
+    if let Err(e) = app.taken().add(booked, now.timestamp()) {
+        // The slot stays taken in memory until the next restart.
+        tracing::error!(error = %e, outcome = "persist_failed", "book");
+    }
+    app.site_limiter.record(SITE);
+    drop(one_at_a_time);
 
     // Google first, so both emails can say what happened. If it fails the booking still goes ahead on
     // the emailed invite (and the standing link, if one is set).
@@ -447,11 +636,29 @@ async fn book_handler(
                 if !b.phone_call {
                     b.meet = made.meet; // a fresh link, or none: never the standing one on a Google invite
                 }
+                let (id, link, phone) = (event.clone(), b.meet.clone(), b.phone_call);
+                app.taken().update(&token, |r| {
+                    r.event = id;
+                    r.uid.clear();
+                    if !phone {
+                        r.meet = link;
+                    }
+                });
             }
             Err(e) => tracing::error!(error = %e, outcome = "google_failed", "book"),
         }
     }
     let b = b;
+
+    // Undoes the reservation (and any Google event) when the booking cannot be completed.
+    let undo = async |event: String| {
+        app.taken().cancel(&token, 0);
+        if let (Some(g), false) = (&app.google, event.is_empty())
+            && let Err(e) = g.delete(&event).await
+        {
+            tracing::error!(error = %e, outcome = "google_failed", "book");
+        }
+    };
 
     if let Some(m) = &app.mailer {
         let owner_msg = Message::builder()
@@ -467,20 +674,19 @@ async fn book_handler(
                 b.owner_body(cfg, &cancel_url),
                 true,
             ));
-        let owner_msg = match owner_msg {
-            Ok(msg) => msg,
-            Err(e) => {
-                tracing::error!(error = %e, outcome = "build_failed", "book");
-                return reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "The booking could not be made.",
-                );
-            }
+        let Ok(owner_msg) = owner_msg else {
+            tracing::error!(outcome = "build_failed", "book");
+            undo(event).await;
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The booking could not be made.",
+            );
         };
-        if let Err(e) = m.send(owner_msg).await {
-            tracing::error!(error = %e, outcome = "smtp_failed", "book");
+        if let Err(class) = m.send(owner_msg).await {
+            tracing::error!(error = %class, outcome = "smtp_failed", "book");
             // With the event on the owner's calendar and the visitor invited, the call is booked anyway.
             if !b.invited {
+                undo(event).await;
                 return reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "The booking could not be made.",
@@ -493,37 +699,6 @@ async fn book_handler(
             "booking saved, but no email is configured so nobody was told"
         );
     }
-
-    // With no email and no Google there is nowhere to send the phone number or note, so the file keeps them.
-    let keep = app.mailer.is_none() && app.google.is_none();
-    let due_window = cfg.reminder_hours * 3600;
-    let booked = Booked {
-        start,
-        email: b.email.clone(),
-        name: b.name.clone(),
-        token,
-        event,
-        // only an emailed invitation needs its id kept, to withdraw it on cancel
-        uid: if b.invited || app.mailer.is_none() {
-            String::new()
-        } else {
-            uid.clone()
-        },
-        zone: b.zone.name().to_owned(),
-        // booked inside the reminder window (or reminders are off): nothing to remind
-        reminded: app.mailer.is_none()
-            || cfg.reminder_hours == 0
-            || start - now.timestamp() <= due_window,
-        phone_call: b.phone_call,
-        meet: b.meet.clone(),
-        phone: if keep { b.phone.clone() } else { String::new() },
-        note: if keep { b.note.clone() } else { String::new() },
-    };
-    if let Err(e) = app.taken().add(booked, now.timestamp()) {
-        // The owner already has the email; the slot stays taken in memory until the next restart.
-        tracing::error!(error = %e, outcome = "persist_failed", "book");
-    }
-    drop(_one_at_a_time);
 
     // The visitor's copy carries only fixed text and the time, so the form can't be used to mail
     // arbitrary words to a stranger.
@@ -550,9 +725,11 @@ async fn book_handler(
         match msg {
             Ok(msg) => match m.send(msg).await {
                 Ok(()) => tracing::info!(outcome = "booked", "book"),
-                Err(e) => tracing::warn!(error = %e, outcome = "booked_no_confirmation", "book"),
+                Err(class) => {
+                    tracing::warn!(error = %class, outcome = "booked_no_confirmation", "book");
+                }
             },
-            Err(e) => tracing::warn!(error = %e, outcome = "booked_no_confirmation", "book"),
+            Err(_) => tracing::warn!(outcome = "booked_no_confirmation", "book"),
         }
     } else {
         tracing::info!(outcome = "booked_no_email", "book");
@@ -587,9 +764,13 @@ async fn cancel_handler(
     State(app): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let cfg = &app.cfg;
+    let body = match read_body(&app, &headers, body).await {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
     let Ok(req) = serde_json::from_slice::<CancelRequest>(&body) else {
         return reply(StatusCode::BAD_REQUEST, "The request could not be read.");
     };
@@ -708,7 +889,10 @@ async fn send_due_reminders(app: &App) {
         .taken()
         .due_reminders(Utc::now().timestamp(), cfg.reminder_hours);
     for b in due {
-        app.taken().set_reminded(&b.token, true);
+        // cancelled since the list was made: nothing to remind
+        if !app.taken().set_reminded(&b.token, true) {
+            continue;
+        }
         let Ok(to) = b.email.parse::<Address>() else {
             continue;
         };
@@ -733,7 +917,7 @@ async fn send_due_reminders(app: &App) {
                 Ok(()) => tracing::info!(outcome = "sent", "reminder"),
                 Err(e) => tracing::warn!(error = %e, outcome = "smtp_failed", "reminder"),
             },
-            Err(e) => tracing::warn!(error = %e, outcome = "build_failed", "reminder"),
+            Err(_) => tracing::warn!(outcome = "build_failed", "reminder"),
         }
     }
 }
@@ -759,40 +943,6 @@ mod tests {
 
     fn peer(ip: &str) -> SocketAddr {
         SocketAddr::new(ip.parse().unwrap(), 4000)
-    }
-
-    #[test]
-    fn a_forwarded_header_is_ignored_unless_configured() {
-        let mut h = HeaderMap::new();
-        h.insert("x-real-ip", "198.51.100.9".parse().unwrap());
-        h.insert("x-forwarded-for", "1.1.1.1, 198.51.100.10".parse().unwrap());
-        let off = config(&[]);
-        assert_eq!(
-            client_ip(&off, &h, peer("203.0.113.5")),
-            "203.0.113.5".parse::<IpAddr>().unwrap()
-        );
-        let real = config(&[("TRUSTED_PROXY_HEADER", "X-Real-IP")]);
-        assert_eq!(
-            client_ip(&real, &h, peer("203.0.113.5")),
-            "198.51.100.9".parse::<IpAddr>().unwrap()
-        );
-        // a list: the entry the nearest proxy added, not the one the client could have forged
-        let xff = config(&[("TRUSTED_PROXY_HEADER", "x-forwarded-for")]);
-        assert_eq!(
-            client_ip(&xff, &h, peer("203.0.113.5")),
-            "198.51.100.10".parse::<IpAddr>().unwrap()
-        );
-        // configured but absent or unreadable: the socket peer
-        let mut bad = HeaderMap::new();
-        bad.insert("x-real-ip", "not an ip".parse().unwrap());
-        assert_eq!(
-            client_ip(&real, &bad, peer("203.0.113.5")),
-            "203.0.113.5".parse::<IpAddr>().unwrap()
-        );
-        assert_eq!(
-            client_ip(&real, &HeaderMap::new(), peer("203.0.113.5")),
-            "203.0.113.5".parse::<IpAddr>().unwrap()
-        );
     }
 
     #[test]
@@ -900,7 +1050,10 @@ mod tests {
         pairs.extend_from_slice(extra);
         let cfg = config(&pairs);
         let taken = Taken::load(file).unwrap();
-        (router(App::new(cfg, None, None, taken).unwrap()), dir)
+        (
+            router(App::new(cfg, None, None, taken, Limits::default()).unwrap()),
+            dir,
+        )
     }
 
     #[tokio::test]
@@ -1225,6 +1378,484 @@ mod tests {
         );
         let (st, _, body) = get("/healthz", None).await;
         assert_eq!((st, body.as_str()), (StatusCode::OK, "ok"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use axum::http::Request;
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn config(pairs: &[(&str, &str)]) -> Config {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        match Config::from_lookup(&|k| m.get(k).cloned()) {
+            Ok(c) => c,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn peer(s: &str) -> SocketAddr {
+        SocketAddr::new(ip(s), 4000)
+    }
+
+    fn build(extra: &[(&str, &str)], limits: Limits) -> (Shared, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "openslot-hard-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bookings.json");
+        let mut pairs = vec![
+            ("BOOK_HOURS", "mon-sun 09:00-17:00"),
+            ("BOOK_NOTICE_HOURS", "0"),
+            ("BOOK_FILE", file.to_str().unwrap()),
+            ("TIMEZONE", "Europe/London"),
+        ];
+        pairs.extend_from_slice(extra);
+        let app = App::new(
+            config(&pairs),
+            None,
+            None,
+            Taken::load(file).unwrap(),
+            limits,
+        )
+        .unwrap();
+        (app, dir)
+    }
+
+    async fn send(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        from: &str,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let mut req = req.body(Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer(from)));
+        let res = router.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or_default(),
+        )
+    }
+
+    async fn starts(router: &Router) -> Vec<String> {
+        let (_, _, s) = send(
+            router,
+            "GET",
+            "/api/slots",
+            "203.0.113.1",
+            &[],
+            serde_json::Value::Null,
+        )
+        .await;
+        s["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|d| {
+                d["slots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["start"].as_str().unwrap().to_owned())
+            })
+            .collect()
+    }
+
+    fn visit(start: &str, email: &str) -> serde_json::Value {
+        json!({"start": start, "name": "A", "email": email, "mode": "video", "zone": "UTC"})
+    }
+
+    #[test]
+    fn a_forwarded_header_is_believed_only_from_a_trusted_peer() {
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "198.51.100.9".parse().unwrap());
+        h.insert("x-forwarded-for", "1.1.1.1, 198.51.100.10".parse().unwrap());
+        // not configured: never, even from the machine itself
+        let off = config(&[]);
+        assert_eq!(client_ip(&off, &h, peer("127.0.0.1")), ip("127.0.0.1"));
+        let real = config(&[("TRUSTED_PROXY_HEADER", "X-Real-IP")]);
+        // loopback, RFC 1918, link-local and unique-local peers are proxies
+        for proxy in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.17.0.1",
+            "192.168.1.5",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert_eq!(
+                client_ip(&real, &h, peer(proxy)),
+                ip("198.51.100.9"),
+                "{proxy}"
+            );
+        }
+        // a stranger on the internet is not: whatever it claims, its own address is used
+        for stranger in ["203.0.113.5", "8.8.8.8", "2001:db8::1", "172.32.0.1"] {
+            assert_eq!(
+                client_ip(&real, &h, peer(stranger)),
+                ip(stranger),
+                "{stranger}"
+            );
+        }
+        // the list of extra proxies opens it for those networks only
+        let listed = config(&[
+            ("TRUSTED_PROXY_HEADER", "x-real-ip"),
+            ("TRUSTED_PROXIES", "203.0.113.0/24 2001:db8::/32"),
+        ]);
+        assert_eq!(
+            client_ip(&listed, &h, peer("203.0.113.5")),
+            ip("198.51.100.9")
+        );
+        assert_eq!(
+            client_ip(&listed, &h, peer("2001:db8::7")),
+            ip("198.51.100.9")
+        );
+        assert_eq!(
+            client_ip(&listed, &h, peer("203.0.114.5")),
+            ip("203.0.114.5")
+        );
+        // a list header: the entry the nearest proxy added, not the one the client could have forged
+        let xff = config(&[("TRUSTED_PROXY_HEADER", "x-forwarded-for")]);
+        assert_eq!(client_ip(&xff, &h, peer("10.0.0.2")), ip("198.51.100.10"));
+        // absent or unreadable: the socket peer
+        let mut bad = HeaderMap::new();
+        bad.insert("x-real-ip", "not an ip".parse().unwrap());
+        assert_eq!(client_ip(&real, &bad, peer("10.0.0.2")), ip("10.0.0.2"));
+        assert_eq!(
+            client_ip(&real, &HeaderMap::new(), peer("10.0.0.2")),
+            ip("10.0.0.2")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forged_header_from_a_stranger_does_not_buy_a_fresh_bucket() {
+        let (app, dir) = build(
+            &[("TRUSTED_PROXY_HEADER", "x-forwarded-for")],
+            Limits::default(),
+        );
+        let router = router(app);
+        let start = starts(&router).await[0].clone();
+        let mut codes = Vec::new();
+        for i in 0..8 {
+            let forged = format!("198.51.100.{}", i + 10);
+            let (st, ..) = send(
+                &router,
+                "POST",
+                "/api/book",
+                "203.0.113.77",
+                &[("x-forwarded-for", &forged)],
+                visit(&start, &format!("f{i}@example.com")),
+            )
+            .await;
+            codes.push(st.as_u16());
+        }
+        assert_eq!(codes[0], 200);
+        assert!(codes[6..].iter().all(|c| *c == 429), "{codes:?}");
+        // the same requests arriving through a real proxy on the private network are counted per forwarded address
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "10.0.0.2",
+            &[("x-forwarded-for", "198.51.100.200")],
+            visit(&start, "p@example.com"),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "a different client, so not rate limited (the slot is taken)"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_site_wide_ceiling_stops_new_bookings_for_everyone() {
+        let (app, dir) = build(&[("MAX_BOOKINGS_PER_HOUR", "2")], Limits::default());
+        let router = router(app);
+        let all = starts(&router).await;
+        let mut codes = Vec::new();
+        for (i, start) in all.iter().enumerate().take(4) {
+            // a different address and a different person each time: only the ceiling can stop this
+            let from = format!("203.0.113.{}", 100 + i);
+            let (st, _, body) = send(
+                &router,
+                "POST",
+                "/api/book",
+                &from,
+                &[],
+                visit(start, &format!("p{i}@example.com")),
+            )
+            .await;
+            codes.push(st.as_u16());
+            if st == StatusCode::TOO_MANY_REQUESTS {
+                assert_eq!(
+                    body["message"],
+                    "Booking is very busy right now. Please try again later."
+                );
+            }
+        }
+        assert_eq!(codes, [200, 200, 429, 429]);
+        // cancelling does not hand the hour back: it is a ceiling on new bookings
+        std::fs::remove_dir_all(dir).ok();
+        // and 0 turns it off
+        let (app, dir) = build(&[("MAX_BOOKINGS_PER_HOUR", "0")], Limits::default());
+        let router = crate::web::router(app);
+        let all = starts(&router).await;
+        for (i, start) in all.iter().enumerate().take(5) {
+            let from = format!("203.0.113.{}", 120 + i);
+            let (st, ..) = send(
+                &router,
+                "POST",
+                "/api/book",
+                &from,
+                &[],
+                visit(start, &format!("q{i}@example.com")),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_same_inbox_cannot_hold_many_calls_and_quoted_addresses_are_refused() {
+        let (app, dir) = build(&[], Limits::default());
+        let router = router(app);
+        let all = starts(&router).await;
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.50",
+            &[],
+            visit(&all[0], "victim+1@gmail.com"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        for (i, same) in [
+            "v.ictim@gmail.com",
+            "victim+2@gmail.com",
+            "VICTIM@googlemail.com",
+            "vic.tim+x@googlemail.com",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let from = format!("203.0.113.{}", 51 + i);
+            let (st, _, body) = send(
+                &router,
+                "POST",
+                "/api/book",
+                &from,
+                &[],
+                visit(&all[i + 1], same),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{same}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("You already have a call booked"),
+                "{same}"
+            );
+        }
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.60",
+            &[],
+            visit(&all[6], "\"victim\"@example.com"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.61",
+            &[],
+            visit(&all[6], "someone.else@gmail.com"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn two_visitors_racing_for_one_slot_get_one_booking() {
+        for _ in 0..5 {
+            let (app, dir) = build(&[], Limits::default());
+            let router = router(app);
+            let start = starts(&router).await[0].clone();
+            let (a, b) = tokio::join!(
+                send(
+                    &router,
+                    "POST",
+                    "/api/book",
+                    "203.0.113.70",
+                    &[],
+                    visit(&start, "a@example.com")
+                ),
+                send(
+                    &router,
+                    "POST",
+                    "/api/book",
+                    "203.0.113.71",
+                    &[],
+                    visit(&start, "b@example.com")
+                ),
+            );
+            let mut codes = [a.0.as_u16(), b.0.as_u16()];
+            codes.sort_unstable();
+            assert_eq!(codes, [200, 409]);
+            let saved = std::fs::read_to_string(dir.join("bookings.json")).unwrap();
+            assert_eq!(saved.matches("\"start\"").count(), 1);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn every_api_answer_is_marked_no_store_and_the_page_is_not() {
+        let (app, dir) = build(&[], Limits::default());
+        let router = router(app);
+        for (method, uri, body) in [
+            ("GET", "/api/config", serde_json::Value::Null),
+            ("GET", "/api/slots", serde_json::Value::Null),
+            ("POST", "/api/book", json!({"start": "x"})),
+            ("POST", "/api/cancel", json!({"token": "x"})),
+            ("POST", "/api/cancel", json!("not an object")),
+            ("GET", "/api/nothing-here", serde_json::Value::Null),
+        ] {
+            let (_, h, _) = send(&router, method, uri, "203.0.113.80", &[], body).await;
+            assert_eq!(h["cache-control"], "no-store", "{method} {uri}");
+        }
+        let (_, h, _) = send(
+            &router,
+            "GET",
+            "/",
+            "203.0.113.80",
+            &[],
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(h["cache-control"], "no-cache");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_background_tick_forgets_old_calls() {
+        let (app, dir) = build(&[], Limits::default());
+        let now = Utc::now().timestamp();
+        let old = Booked {
+            start: now - 8 * 86_400,
+            ..crate::store::tests_support::booked()
+        };
+        app.taken().add(old, now - 9 * 86_400).unwrap();
+        assert_eq!(app.taken().starts().len(), 1);
+        background_tick(&app).await;
+        assert!(app.taken().starts().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("bookings.json")).unwrap(),
+            "[]"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Reads from `sock` until it is closed or `secs` pass; returns what arrived and whether it closed.
+    async fn drain(sock: &mut tokio::net::TcpStream, secs: u64) -> (String, bool) {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        let end = tokio::time::Instant::now() + Duration::from_secs(secs);
+        loop {
+            match tokio::time::timeout_at(end, sock.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    return (String::from_utf8_lossy(&got).into_owned(), true);
+                }
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Err(_) => return (String::from_utf8_lossy(&got).into_owned(), false),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_clients_are_cut_off() {
+        let limits = Limits {
+            header_read: Duration::from_millis(300),
+            body_read: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let (app, dir) = build(&[], limits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, app, std::future::pending()));
+
+        // a normal request is fine
+        let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ok.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let (text, _) = drain(&mut ok, 3).await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+
+        // headers that never finish: the server hangs up (the test waits at most 3 s, the limit is 0.3 s)
+        let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"POST /api/book HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        let (_, closed) = drain(&mut slow, 3).await;
+        assert!(
+            closed,
+            "a client that never finishes its headers was left connected"
+        );
+
+        // headers sent, body promised but never sent: answered 408
+        let mut stall = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stall
+            .write_all(b"POST /api/book HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{\"sta")
+            .await
+            .unwrap();
+        let (text, _) = drain(&mut stall, 3).await;
+        assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+
+        // a declared oversize body is refused without reading it
+        let mut big = tokio::net::TcpStream::connect(addr).await.unwrap();
+        big.write_all(b"POST /api/book HTTP/1.1\r\nHost: x\r\nContent-Length: 99999\r\n\r\n")
+            .await
+            .unwrap();
+        let (text, _) = drain(&mut big, 3).await;
+        assert!(text.starts_with("HTTP/1.1 413"), "{text}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

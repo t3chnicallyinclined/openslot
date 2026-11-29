@@ -14,19 +14,62 @@ pub struct Mailer {
     pub from: Mailbox,
     pub to: Mailbox,
 }
+/// How the connection to the SMTP server is protected.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Security {
+    /// TLS from the first byte (port 465).
+    Implicit,
+    /// STARTTLS, and the connection fails if the server does not offer it.
+    Required,
+    /// TLS if the server offers it; only without a login, e.g. a local relay.
+    Opportunistic,
+}
+
+/// With a login (`SMTP_USER`) TLS is always required, on every port, so the password never travels in
+/// the clear. Without a login: 465 is implicit TLS, 587 requires STARTTLS, other ports are opportunistic.
+pub fn security(port: u16, has_login: bool) -> Security {
+    match (port, has_login) {
+        (465, _) => Security::Implicit,
+        (587, _) | (_, true) => Security::Required,
+        _ => Security::Opportunistic,
+    }
+}
+
+/// What went wrong with a send, in words that cannot carry an address or a server's reply text.
+pub fn error_class(e: &lettre::transport::smtp::Error) -> String {
+    let kind = if e.is_timeout() {
+        "timeout"
+    } else if e.is_tls() {
+        "tls"
+    } else if e.is_permanent() {
+        "permanent"
+    } else if e.is_transient() {
+        "transient"
+    } else if e.is_client() {
+        "client"
+    } else if e.is_response() {
+        "response"
+    } else {
+        "other"
+    };
+    match e.status() {
+        Some(code) => format!("smtp {kind} {code}"),
+        None => format!("smtp {kind}"),
+    }
+}
 
 impl Mailer {
     pub fn new(cfg: &Smtp) -> Result<Self, String> {
-        // 465 is implicit TLS, 587 requires STARTTLS; any other port (25, 2525, a local relay) upgrades
-        // to TLS when the server offers it.
-        let builder = match cfg.port {
-            465 => AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host)
-                .map_err(|e| format!("SMTP_HOST: {e}"))?,
-            587 => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)
-                .map_err(|e| format!("SMTP_HOST: {e}"))?,
-            _ => {
-                let params =
-                    TlsParameters::new(cfg.host.clone()).map_err(|e| format!("SMTP_HOST: {e}"))?;
+        let host_err = |e: lettre::transport::smtp::Error| format!("SMTP_HOST: {e}");
+        let builder = match security(cfg.port, cfg.auth.is_some()) {
+            Security::Implicit => {
+                AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host).map_err(host_err)?
+            }
+            Security::Required => {
+                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host).map_err(host_err)?
+            }
+            Security::Opportunistic => {
+                let params = TlsParameters::new(cfg.host.clone()).map_err(host_err)?;
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.host)
                     .tls(Tls::Opportunistic(params))
             }
@@ -46,13 +89,13 @@ impl Mailer {
         })
     }
 
+    /// The error is a class and status code only: lettre's own text can repeat the recipient's address.
     pub async fn send(&self, message: Message) -> Result<(), String> {
-        // lettre's error text carries the server's reply, never the credentials.
         self.transport
             .send(message)
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| error_class(&e))
     }
 }
 
@@ -121,5 +164,24 @@ mod tests {
             .unwrap();
         let raw = String::from_utf8(m.formatted()).unwrap();
         assert!(!raw.contains("\r\nBcc:"), "{raw}");
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn a_login_always_means_tls() {
+        assert_eq!(security(465, true), Security::Implicit);
+        assert_eq!(security(465, false), Security::Implicit);
+        assert_eq!(security(587, true), Security::Required);
+        assert_eq!(security(587, false), Security::Required);
+        // the cases that used to be plaintext-capable
+        assert_eq!(security(25, true), Security::Required);
+        assert_eq!(security(2525, true), Security::Required);
+        // opportunistic only without credentials
+        assert_eq!(security(25, false), Security::Opportunistic);
+        assert_eq!(security(1025, false), Security::Opportunistic);
     }
 }

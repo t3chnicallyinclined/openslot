@@ -74,22 +74,23 @@ fn segment(s: &str) -> String {
         .collect()
 }
 
-/// Google's own error code and message from a reply body, cut short. Never our request.
+/// Google's own error code from a reply body: a short machine word such as `invalid_grant` or
+/// `PERMISSION_DENIED`, never the free text (which can quote the guest's address) and never our request.
 fn google_error(body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let text = match &v["error"] {
-        Value::String(code) => format!(
-            "{code} {}",
-            v["error_description"].as_str().unwrap_or_default()
-        ),
+    let word = match &v["error"] {
+        Value::String(code) => code.as_str(),
         Value::Object(o) => o
-            .get("message")
+            .get("status")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        _ => String::new(),
+            .or_else(|| o.get("errors")?.get(0)?.get("reason")?.as_str())
+            .unwrap_or_default(),
+        _ => "",
     };
-    text.trim().chars().take(200).collect()
+    word.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(60)
+        .collect()
 }
 
 fn meet_link(event: &Value) -> String {
@@ -447,7 +448,7 @@ mod tests {
                     f.busy_calls.fetch_add(1, Ordering::SeqCst);
                     f.seen.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
                     if f.busy_fails {
-                        (StatusCode::FORBIDDEN, r#"{"error":{"code":403,"message":"Insufficient Permission"}}"#)
+                        (StatusCode::FORBIDDEN, r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Cannot invite guest@example.org"}}"#)
                     } else {
                         (
                             StatusCode::OK,
@@ -616,7 +617,8 @@ mod tests {
         let err = g.busy_fresh(from, to).await.unwrap_err();
         assert!(
             err.contains("http 403")
-                && err.contains("Insufficient Permission")
+                && err.contains("PERMISSION_DENIED")
+                && !err.contains("example.org")
                 && !err.contains("s3cret"),
             "{err}"
         );

@@ -11,7 +11,7 @@ Fixes are released as a new version tag. Only the latest release is supported.
 
 ## What openslot stores
 
-In one JSON file (`BOOK_FILE`, `/data/bookings.json` in Docker), for each upcoming call:
+In one JSON file (`BOOK_FILE`, `/data/bookings.json` in Docker), for each call:
 
 - the start time, the visitor's name and email address, and the secret cancel token;
 - the visitor's time zone name, a flag that says the reminder was sent, and whether the call is
@@ -22,33 +22,57 @@ In one JSON file (`BOOK_FILE`, `/data/bookings.json` in Docker), for each upcomi
 Only when no email and no Google is configured (so there is nowhere else to send them), the file
 also keeps the visitor's phone number and note, so the owner can read them there.
 
-Calls are removed from the file a week after they happen, or when they are cancelled. The file is
+A call is removed when it is cancelled. A finished call stays for seven days and is then removed:
+the server checks once a minute and rewrites the file when it removes something. The file is
 created readable only by its owner on Linux and macOS.
 
 ## What it does not store
 
 No payment details, no passwords, no accounts, no analytics, no cookies. Visitor details are never
-written to the log. The page loads nothing from other sites (no fonts, scripts or trackers).
+written to the log, and neither is the text of an SMTP or Google error (the log has a status code
+or an error class only, because such text can repeat an email address).
 
-## What it sends
+## What leaves the server, and who sees what
 
-- Email through the SMTP server you set, to you and to the visitor. The visitor's copy has fixed
-  text, the time and a cancel link; it never repeats what they typed.
-- Requests to Google (`oauth2.googleapis.com`, `www.googleapis.com`) only when Google is on.
+- **Email** goes through the SMTP server you set, so that provider sees it. The visitor's copy has
+  fixed text, the time and a cancel link; it never repeats what they typed. With a login
+  (`SMTP_USER`), TLS is required on every port.
+- **The visitor sees your `MAIL_TO` address.** It is the Reply-To of their emails and the
+  organiser of the calendar invite. With Google on they also see the address of the Google
+  account that owns the calendar, as the organiser of the Google invite.
+- **Google** (`oauth2.googleapis.com`, `www.googleapis.com`) is contacted only when Google is on.
+  The visitor's email address is sent to Google as a guest of the event, and Google then sends
+  them its own invite. The title, the time and the cancel link go with it. The visitor's name,
+  phone number and note are not sent.
+- **`LOGO_URL`** makes the visitor's browser load an image from another origin, which then sees
+  the visitor's address and the page address. The content security policy allows exactly that one
+  origin for images. Leave it empty to load nothing from other origins. The page loads no fonts,
+  scripts or trackers.
 
 ## Secrets
 
 `SMTP_PASS`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REFRESH_TOKEN` are read from the environment and
 are never printed by the server or by `openslot check`. Keep your `.env` file out of version
-control. `openslot google-auth` prints the refresh token once, on your terminal, by design.
+control. `openslot google-auth` reads the client id and secret from the environment (or, if you
+prefer, from `--client-id` and `--client-secret`, which are visible in the process list and shell
+history), and prints the refresh token once, on your terminal, by design.
 
 ## Protections built in
 
 - A strict Content-Security-Policy with no inline script. The page cannot be embedded in other
   sites unless you list them in `FRAME_ANCESTORS`.
-- Rate limits per client address on booking, listing times and cancelling.
+- Rate limits per client address on booking, listing times and cancelling (IPv6 clients by their
+  /64), a table that cannot grow past a fixed size, and a site-wide ceiling on new bookings per
+  hour (`MAX_BOOKINGS_PER_HOUR`).
+- A forwarded-for header is believed only when you name it in `TRUSTED_PROXY_HEADER` and the
+  connection itself comes from this machine, a private network address, or `TRUSTED_PROXIES`.
+  The compose file publishes the port on `127.0.0.1` only.
+- One upcoming call per inbox: `+tag`, Gmail dots and `googlemail.com` do not make a new person,
+  and quoted addresses are refused.
 - Cancel links carry 128 random bits, are compared in constant time, and need a second click so
-  that mail scanners that open links cancel nothing.
-- A forwarded-for header is believed only if you name it in `TRUSTED_PROXY_HEADER`.
-- Request bodies are capped at 16 KiB, and every typed field is length-limited and stripped of
-  control characters before it is used in an email header or invite.
+  that mail scanners that open links cancel nothing. The page removes the token from the address
+  bar as soon as it has read it.
+- Request bodies are capped at 16 KiB. Headers must arrive within 10 seconds, bodies within 10
+  seconds, and no request may run longer than 90 seconds. Every typed field is length-limited and
+  stripped of control characters before it is used in an email header or invite.
+- Every `/api` answer is sent with `Cache-Control: no-store`.

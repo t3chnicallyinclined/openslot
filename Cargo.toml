@@ -11,6 +11,10 @@ categories = ["web-programming::http-server"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util", "limit"] }
+tower-http = { version = "0.6", default-features = false, features = ["timeout"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls-tls"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -22,9 +26,6 @@ getrandom = "0.4"
 sha2 = "0.11"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
-
-[dev-dependencies]
-tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [profile.release]
 opt-level = 3

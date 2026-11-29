@@ -9,17 +9,17 @@ openslot is a "pick a time" booking page that you host yourself. A visitor picks
 You need [Docker](https://docs.docker.com/get-docker/). Then:
 
 ```sh
-docker run -p 8080:8080 -v openslot-data:/data ghcr.io/t3chnicallyinclined/openslot:latest
+docker run -p 127.0.0.1:8080:8080 -v openslot-data:/data ghcr.io/t3chnicallyinclined/openslot:latest
 ```
 
-Open <http://localhost:8080>. You get a working page with these defaults: weekdays 09:00 to 17:00 UTC, 30-minute calls, video or phone. Bookings are saved in the `openslot-data` volume.
+Open <http://localhost:8080>. The port is published on this machine only; to let the public in, put a reverse proxy in front (see "Put it on your site"). You get a working page with these defaults: weekdays 09:00 to 17:00 UTC, 30-minute calls, video or phone. Bookings are saved in the `openslot-data` volume.
 
 Without email set up, bookings are saved but nobody is emailed, and the page tells you so (only when you view it on localhost). The next section fixes that.
 
 To change settings, put them in a file called `.env` (start from [`.env.example`](.env.example), it explains every line) and pass it in:
 
 ```sh
-docker run -p 8080:8080 -v openslot-data:/data --env-file .env ghcr.io/t3chnicallyinclined/openslot:latest
+docker run -p 127.0.0.1:8080:8080 -v openslot-data:/data --env-file .env ghcr.io/t3chnicallyinclined/openslot:latest
 ```
 
 Or use Docker Compose, which does the same with a named volume:
@@ -108,10 +108,12 @@ There are two ways. With neither, the visitor is told you will send a link befor
 2. On a computer with a web browser, run:
 
    ```sh
-   openslot google-auth --client-id YOUR_ID --client-secret YOUR_SECRET
+   export GOOGLE_CLIENT_ID=YOUR_ID
+   export GOOGLE_CLIENT_SECRET=YOUR_SECRET
+   openslot google-auth
    ```
 
-   (With Docker: `docker run --rm -it --network host ghcr.io/t3chnicallyinclined/openslot google-auth --client-id ... --client-secret ...`. On macOS and Windows Docker Desktop, download the binary instead, because the browser has to reach the program.)
+   The two values are read from the environment, so the secret does not end up in your shell history or in the process list. (With Docker: `docker run --rm -it --network host -e GOOGLE_CLIENT_ID -e GOOGLE_CLIENT_SECRET ghcr.io/t3chnicallyinclined/openslot google-auth`. On macOS and Windows Docker Desktop, download the binary instead, because the browser has to reach the program.)
 3. Open the address it prints, sign in, and press Allow. Tick every box: the calendar events permission and the free/busy permission.
 4. It prints three lines. Paste them into `.env`:
 
@@ -152,7 +154,11 @@ book.example.com {
 
 Then set `PUBLIC_URL=https://book.example.com` (it goes into the cancel links in emails).
 
-Also tell openslot which header your proxy uses to pass on the visitor's real address, so the rate limits count visitors and not the proxy: `TRUSTED_PROXY_HEADER=x-forwarded-for` for Caddy and most proxies (the last entry is the one used), or `cf-connecting-ip` behind Cloudflare. Only name a header your proxy sets itself, because a header from the open internet can be forged. Left empty, the rate limits use the connecting address, which behind a proxy is the proxy.
+Also tell openslot which header your proxy uses to pass on the visitor's real address, so the rate limits count visitors and not the proxy: `TRUSTED_PROXY_HEADER=x-forwarded-for` for Caddy and most proxies (the last entry is the one used), or `cf-connecting-ip` behind Cloudflare. Left empty, the rate limits use the connecting address, which behind a proxy is the proxy.
+
+The header is believed only when the connection itself comes from a proxy you can trust: this machine (loopback), a private network address (10.x, 172.16 to 31.x, 192.168.x, fc00::/7, link-local), or a network you list in `TRUSTED_PROXIES` (for example `TRUSTED_PROXIES=203.0.113.0/24`). A request from any other address is counted under its own address, whatever header it carries, so a visitor cannot invent a fresh identity for each request. If your proxy reaches openslot from a public address, for example a cloud load balancer, list it in `TRUSTED_PROXIES`. IPv6 visitors are counted by their /64 network.
+
+The compose file publishes the port on `127.0.0.1` only, so the proxy on the same machine is the only way in. Change that to `"8080:8080"` only if you mean to let the whole network reach openslot directly.
 
 ## All settings
 
@@ -176,7 +182,7 @@ Every setting is an environment variable. A bad value stops the program at start
 | `BOOK_FILE` | `/data/bookings.json` | Where bookings are kept. |
 | `MEET_URL` | none | One standing video link for every video call. |
 | `SMTP_HOST` | none | Turns email on. Then `MAIL_FROM` and `MAIL_TO` are required. |
-| `SMTP_PORT` | `587` | 465 is TLS at once, 587 is STARTTLS, others use TLS when offered. |
+| `SMTP_PORT` | `587` | 465 is TLS at once, 587 is STARTTLS. With `SMTP_USER` set, every other port also requires STARTTLS. Without a login, other ports use TLS when the server offers it (fine for a local relay). |
 | `SMTP_USER`, `SMTP_PASS` | none | Login. Both or neither. |
 | `MAIL_FROM` | none | Sender address, or `Name <address>`. |
 | `MAIL_TO` | none | Where you are told about bookings. |
@@ -184,10 +190,12 @@ Every setting is an environment variable. A bad value stops the program at start
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | none | Turn on Google Calendar. All three or none. Get them with `openslot google-auth`. |
 | `GOOGLE_CALENDAR` | `primary` | Which calendar to use. |
 | `ACCENT_COLOR` | `#2563eb` | Button and highlight colour. |
-| `LOGO_URL` | none | An `https://` image shown at the top of the page. |
+| `LOGO_URL` | none | An `https://` image shown at the top of the page. Visitors' browsers load it from that site. |
 | `HIDE_CREDIT` | `false` | `true` leaves the small "openslot" link off the page. |
 | `BIND` | `0.0.0.0:8080` | Address and port to listen on. |
-| `TRUSTED_PROXY_HEADER` | none | Header that carries the real client address, when behind a proxy. |
+| `TRUSTED_PROXY_HEADER` | none | Header that carries the real client address, when behind a proxy. Believed only from a trusted peer (below). |
+| `TRUSTED_PROXIES` | none | Extra networks (`203.0.113.0/24`, `2001:db8::/32`, or single addresses, separated by spaces or commas) whose connections may set that header. Loopback and private addresses are always trusted. |
+| `MAX_BOOKINGS_PER_HOUR` | `20` | Most new bookings per hour across all visitors. `0` is no ceiling. Answers `429` when reached. |
 | `FRAME_ANCESTORS` | none (no embedding) | Sites allowed to embed the page, separated by spaces. |
 | `CORS_ORIGINS` | none | Sites allowed to call the API from a browser, separated by commas. |
 | `RUST_LOG` | `info` | Log detail. |
@@ -227,7 +235,7 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
 
 **`GET /healthz`** returns `ok`.
 
-Limits: 6 booking attempts per address per hour, 60 slot reads per minute, 20 cancel requests per ten minutes.
+Limits: 6 booking attempts per address per hour (an IPv6 address counts as its /64), 60 slot reads per minute, 20 cancel requests per ten minutes, and `MAX_BOOKINGS_PER_HOUR` (default 20) new bookings per hour in total, which answers `429` for everyone once it is reached. A request must send its headers within 10 seconds and its body within 10 seconds, and no request may take longer than 90 seconds. Every `/api` answer carries `Cache-Control: no-store`.
 
 ## What it stores
 
@@ -242,7 +250,14 @@ One JSON file (`BOOK_FILE`), rewritten whole each time it changes. For each upco
 - A few small extras so later emails are right: the visitor's time zone name, whether the call is by phone, the video link, a "reminder sent" flag, and the ids of the Google event or emailed invite (so a cancel can remove them).
 - Only if there is neither email nor Google, the phone number and note too, because otherwise nobody could read them.
 
-Calls are dropped from the file a week after they happen, or when cancelled. Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log. See [SECURITY.md](SECURITY.md).
+A call is removed from the file when it is cancelled, and a call that has finished is removed within a minute of being more than seven days past (the server checks once a minute and rewrites the file when it removes something). Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log, and neither is the text of any mail server or Google error (only a status code or error class). See [SECURITY.md](SECURITY.md).
+
+### Who sees what, and what leaves your server
+
+- **Your address.** The visitor sees your `MAIL_TO` address: it is the Reply-To on their emails and the organiser on the calendar invite. With Google on, they also see the address of the Google account that owns the calendar, as the organiser of the Google invite. Use an address you are happy to show.
+- **Google.** With Google on, the visitor's email address is sent to Google as a guest of the event, and Google sends them its own invite. The event title, time and the cancel link go with it. The visitor's name, phone number and note are not sent.
+- **Your logo.** If you set `LOGO_URL`, the visitor's browser loads that image from the other site, which then sees their address and the page address. Leave it empty to load nothing from other origins. (The page's content security policy allows exactly that one origin for images.)
+- **Email.** Mail goes through the SMTP server you configure, so that provider sees it.
 
 A file that exists but cannot be read stops the program at start, so a damaged file is never silently replaced by an empty one.
 
@@ -252,7 +267,7 @@ A file that exists but cannot be read stops the program at start, so a damaged f
 - No payments.
 - No accounts or login for visitors.
 - It checks your busy times only through Google Calendar. Other calendars are not read.
-- One visitor email can have one upcoming call at a time.
+- One person can have one upcoming call at a time. Addresses that reach the same inbox count as one: a `+tag` is ignored, and for Gmail the dots are ignored and `googlemail.com` is the same as `gmail.com`. Addresses with a quoted part (`"like this"@example.com`) are refused.
 - It does not send an SMS.
 
 ## Develop

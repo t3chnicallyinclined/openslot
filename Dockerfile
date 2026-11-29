@@ -1,5 +1,10 @@
 # Build a static musl binary, then ship it alone in an empty image.
-FROM rust:1.93-alpine AS build
+#
+# The builder is pinned by digest (the multi-arch index of rust:1.93-alpine, read from the Docker registry
+# on 2026-11-29) so a build is the same build. Only the compiler comes from this image: the final image
+# is `scratch`, so a stale base image carries no OS packages into what ships. To update the compiler,
+# look up the new digest (`docker buildx imagetools inspect rust:<version>-alpine`) and change it here.
+FROM rust:1.93-alpine@sha256:4fec02de605563c297c78a31064c8335bc004fa2b0bf406b1b99441da64e2d2d AS build
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
