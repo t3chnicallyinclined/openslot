@@ -89,11 +89,6 @@ pub fn when_short(start: DateTime<Utc>, zone: Tz) -> String {
         .to_string()
 }
 
-/// The zone a stored booking should be written in: the visitor's, or the host's.
-pub fn zone_or(name: &str, fallback: Tz) -> Tz {
-    name.parse().unwrap_or(fallback)
-}
-
 impl Request {
     pub fn is_bot(&self) -> bool {
         !self.website.trim().is_empty()
@@ -132,7 +127,7 @@ impl Request {
         if note.chars().count() > 1000 {
             return Err("note");
         }
-        let zone = zone_or(self.zone.trim(), cfg.tz);
+        let zone = self.zone.trim().parse().unwrap_or(cfg.tz);
         Ok(Booking {
             start,
             name,
@@ -147,26 +142,53 @@ impl Request {
     }
 }
 
-/// The context every message needs, taken from the config.
-pub struct Voice<'a> {
-    pub cfg: &'a Config,
+/// The fixed title used on invites and on the Google Calendar event.
+pub fn summary(cfg: &Config) -> String {
+    format!("{} with {}", cfg.event, cfg.host_label())
 }
 
-impl Voice<'_> {
-    fn host(&self) -> &str {
-        self.cfg.host_label()
-    }
+fn prodid(cfg: &Config) -> String {
+    format!("-//openslot//{}//EN", cfg.domain)
+}
 
-    pub fn sender(&self) -> (String, String) {
-        (
-            format!("-//openslot//{}//EN", self.cfg.domain),
-            self.cfg.business.clone(),
-        )
-    }
+/// Where the visitor reads how the call will happen. The words differ a little by place; they are all
+/// here so they cannot drift apart.
+#[derive(Clone, Copy)]
+pub enum Told {
+    /// The confirmation email and the emailed invite.
+    Email,
+    /// The Google Calendar event, which carries its own Meet link.
+    GoogleEvent,
+    /// The reminder email.
+    Reminder,
+    /// The page, right after booking. It never shows the link itself: that goes only to the address
+    /// they gave. `invited`: Google is sending the invite. `email`: this server sends email.
+    Page { invited: bool, email: bool },
+}
 
-    /// The fixed title used on invites and on the Google Calendar event.
-    pub fn summary(&self) -> String {
-        format!("{} with {}", self.cfg.event, self.host())
+/// One or two lines of fixed text: how the call will happen.
+pub fn how_line(cfg: &Config, phone_call: bool, meet: &str, told: Told) -> String {
+    let host = cfg.host_label();
+    if phone_call {
+        return format!("{host} will call you at the number you gave.");
+    }
+    match told {
+        Told::GoogleEvent => "Join with the Google Meet link on this invite.".to_owned(),
+        Told::Page { invited: true, .. } => {
+            "Google Calendar is sending you an invite with your video link.".to_owned()
+        }
+        Told::Page { email: true, .. } if !meet.is_empty() => {
+            "Your invite has the video link.".to_owned()
+        }
+        Told::Page { email: true, .. } => {
+            format!("{host} will email you the video link before the call.")
+        }
+        Told::Page { .. } => format!("{host} will send you a video link before the call."),
+        Told::Reminder if meet.is_empty() => "Use the video link in your invite.".to_owned(),
+        Told::Email if meet.is_empty() => {
+            format!("{host} will email you a video link before the call.")
+        }
+        Told::Email | Told::Reminder => format!("Join by video at the time of the call:\n{meet}"),
     }
 }
 
@@ -179,31 +201,23 @@ impl Booking {
         }
     }
 
-    /// One line for the page and the visitor's email: how the call will happen.
-    pub fn how_line(&self, cfg: &Config) -> String {
-        if self.phone_call {
-            format!("{} will call you at the number you gave.", cfg.host_label())
-        } else if self.meet.is_empty() {
-            format!(
-                "{} will email you a video link before the call.",
-                cfg.host_label()
-            )
-        } else {
-            format!("Join by video at the time of the call:\n{}", self.meet)
-        }
+    fn how_line(&self, cfg: &Config, told: Told) -> String {
+        how_line(cfg, self.phone_call, &self.meet, told)
+    }
+
+    /// What the page says right after booking. `email`: this server sends email.
+    pub fn page_line(&self, cfg: &Config, email: bool) -> String {
+        let invited = self.invited;
+        self.how_line(cfg, Told::Page { invited, email })
     }
 
     /// What the Google Calendar event says. Fixed text only: Google mails it to the address given.
     pub fn event_description(&self, cfg: &Config, cancel: &str) -> String {
-        let how = if self.phone_call {
-            format!("{} will call you at the number you gave.", cfg.host_label())
-        } else {
-            "Join with the Google Meet link on this invite.".to_owned()
-        };
         format!(
-            "Your {} with {}.\n{how}\n\nNeed to cancel or pick a different time? Use this link:\n{cancel}",
+            "Your {} with {}.\n{}\n\nNeed to cancel or pick a different time? Use this link:\n{cancel}",
             cfg.event,
-            cfg.host_label()
+            cfg.host_label(),
+            self.how_line(cfg, Told::GoogleEvent)
         )
     }
 
@@ -227,8 +241,6 @@ impl Booking {
         attendee: &str,
         for_owner: bool,
     ) -> String {
-        let voice = Voice { cfg };
-        let (prodid, name) = voice.sender();
         let (summary, description) = if for_owner {
             let mut d = format!("{} with {} <{}>", self.how(), self.name, self.email);
             if !self.phone.is_empty() {
@@ -242,19 +254,17 @@ impl Booking {
             }
             (format!("{}: {}", cfg.event, self.name), d)
         } else {
-            (
-                voice.summary(),
-                format!(
-                    "{}\n{}\nTo change the time, use the link in the confirmation email.",
-                    voice.summary(),
-                    self.how_line(cfg)
-                ),
-            )
+            let summary = summary(cfg);
+            let description = format!(
+                "{summary}\n{}\nTo change the time, use the link in the confirmation email.",
+                self.how_line(cfg, Told::Email)
+            );
+            (summary, description)
         };
         ics::request(
             &Sender {
-                prodid: &prodid,
-                organizer_name: &name,
+                prodid: &prodid(cfg),
+                organizer_name: &cfg.business,
             },
             &ics::Event {
                 uid,
@@ -325,7 +335,7 @@ impl Booking {
 
     /// Fixed text plus the time: nothing the visitor typed is echoed back to the address they gave.
     pub fn visitor_body(&self, cfg: &Config, cancel: &str) -> String {
-        let mut how = self.how_line(cfg);
+        let mut how = self.how_line(cfg, Told::Email);
         if self.invited {
             how += "\n\nA calendar invite from Google Calendar is on its way to this address.";
         }
@@ -345,87 +355,103 @@ impl Booking {
 
 /// The reminder sent before a call. Fixed text, the time in the visitor's zone, and the cancel link.
 pub fn reminder_subject(cfg: &Config, b: &Booked) -> String {
-    let at = DateTime::from_timestamp(b.start, 0).unwrap_or_default();
     format!(
         "Reminder: your {} with {}, {}",
         cfg.event,
         cfg.host_label(),
-        when_short(at, zone_or(&b.zone, cfg.tz))
+        when_short(b.at(), b.tz(cfg.tz))
     )
 }
 
 pub fn reminder_body(cfg: &Config, b: &Booked, cancel: &str) -> String {
-    let at = DateTime::from_timestamp(b.start, 0).unwrap_or_default();
-    let how = if b.phone_call {
-        format!("{} will call you at the number you gave.", cfg.host_label())
-    } else if b.meet.is_empty() {
-        "Use the video link in your invite.".to_owned()
-    } else {
-        format!("Join by video at the time of the call:\n{}", b.meet)
-    };
     format!(
-        "Hi,\n\nA reminder that your {} with {} is on {}.\n\n{how}\n\n\
+        "Hi,\n\nA reminder that your {} with {} is on {}.\n\n{}\n\n\
          Need to cancel or pick a different time? Use this link:\n{cancel}\n\n-- \n{}\n{}\n",
         cfg.event,
         cfg.host_label(),
-        when(at, zone_or(&b.zone, cfg.tz)),
+        when(b.at(), b.tz(cfg.tz)),
+        how_line(cfg, b.phone_call, &b.meet, Told::Reminder),
         cfg.business,
         cfg.public_url,
     )
 }
 
 pub fn cancel_visitor_subject(cfg: &Config, b: &Booked) -> String {
-    let at = DateTime::from_timestamp(b.start, 0).unwrap_or_default();
     format!(
         "Cancelled: your {} with {}, {}",
         cfg.event,
         cfg.host_label(),
-        when_short(at, zone_or(&b.zone, cfg.tz))
+        when_short(b.at(), b.tz(cfg.tz))
     )
 }
 
 pub fn cancel_visitor_body(cfg: &Config, b: &Booked) -> String {
-    let at = DateTime::from_timestamp(b.start, 0).unwrap_or_default();
     format!(
         "Hi,\n\nYour {} with {} on {} is cancelled.\n\nWant another time? Pick one at {}\n\n-- \n{}\n",
         cfg.event,
         cfg.host_label(),
-        when(at, zone_or(&b.zone, cfg.tz)),
+        when(b.at(), b.tz(cfg.tz)),
         cfg.public_url,
         cfg.business,
     )
 }
 
 pub fn cancel_owner_subject(cfg: &Config, b: &Booked) -> String {
-    let at = DateTime::from_timestamp(b.start, 0).unwrap_or_default();
-    format!("Cancelled: {}", when_short(at, cfg.tz))
+    format!("Cancelled: {}", when_short(b.at(), cfg.tz))
 }
 
 pub fn cancel_owner_body(cfg: &Config, b: &Booked) -> String {
-    let at = DateTime::from_timestamp(b.start, 0).unwrap_or_default();
     format!(
         "The call on {} was cancelled from its cancel link. The slot is open again.\n\nName:  {}\nEmail: {}\n",
-        when(at, cfg.tz),
+        when(b.at(), cfg.tz),
         b.name,
         b.email
+    )
+}
+
+/// The calendar message that withdraws an emailed invitation from the calendar of `attendee`.
+pub fn withdrawal(cfg: &Config, b: &Booked, organizer: &str, attendee: &str) -> String {
+    ics::cancel(
+        &Sender {
+            prodid: &prodid(cfg),
+            organizer_name: &cfg.business,
+        },
+        &b.uid,
+        b.start,
+        cfg.minutes,
+        &summary(cfg),
+        organizer,
+        attendee,
+    )
+}
+
+/// To the owner when the server starts and finds a call whose booking it never finished.
+pub fn unfinished_subject(cfg: &Config, b: &Booked) -> String {
+    format!("Please check: {}, {}", when_short(b.at(), cfg.tz), b.name)
+}
+
+pub fn unfinished_body(cfg: &Config, b: &Booked, cancel: &str) -> String {
+    format!(
+        "The server stopped while this {} was being booked. The time is held, but the confirmation \
+         emails may not have gone out, so please check with them.\n\n\
+         When:  {}\nHow:   {}\nName:  {}\nEmail: {}\n\n\
+         To cancel and free the slot (they are told by email): {cancel}\n",
+        cfg.event,
+        when(b.at(), cfg.tz),
+        if b.phone_call {
+            "Phone call"
+        } else {
+            "Video call"
+        },
+        b.name,
+        b.email,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-
-    pub fn cfg(pairs: &[(&str, &str)]) -> Config {
-        let m: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        match Config::from_lookup(&|k| m.get(k).cloned()) {
-            Ok(c) => c,
-            Err(e) => panic!("{e}"),
-        }
-    }
+    use crate::testutil::{booked, config as cfg};
 
     fn base() -> Request {
         Request {
@@ -597,7 +623,7 @@ mod tests {
         let stored = Booked {
             start: b.start.timestamp(),
             zone: "Asia/Tokyo".into(),
-            ..crate::store::tests_support::booked()
+            ..booked()
         };
         assert!(reminder_body(&c, &stored, CANCEL).contains("12:00 AM JST"));
         assert!(cancel_visitor_subject(&c, &stored).contains("JST"));
@@ -662,7 +688,7 @@ mod tests {
             name: typed_name.into(),
             phone: typed_phone.into(),
             note: typed_note.into(),
-            ..crate::store::tests_support::booked()
+            ..booked()
         };
         let later = [
             cancel_visitor_subject(&c, &stored),
@@ -811,18 +837,15 @@ mod tests {
                 .contains("LOCATION:Phone call")
         );
         // a withdrawn invite names the same event
-        let (prodid, name) = Voice { cfg: &c }.sender();
-        let gone = ics::cancel(
-            &Sender {
-                prodid: &prodid,
-                organizer_name: &name,
-            },
-            "u1@book.example.com",
-            b.start.timestamp(),
-            30,
-            "30-minute call with Acme",
-            "owner@example.com",
-            "a@b.co",
+        let stored = Booked {
+            start: b.start.timestamp(),
+            uid: "u1@book.example.com".into(),
+            ..booked()
+        };
+        let gone = withdrawal(&c, &stored, "owner@example.com", "a@b.co");
+        assert!(
+            gone.contains("SUMMARY:Cancelled: 30-minute call with Acme"),
+            "{gone}"
         );
         assert!(
             gone.contains("METHOD:CANCEL")

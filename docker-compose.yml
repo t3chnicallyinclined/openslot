@@ -4,6 +4,8 @@ services:
     # Or use the published image instead of building:
     # image: ghcr.io/t3chnicallyinclined/openslot:latest
     restart: unless-stopped
+    # When stopped it finishes the booking in progress and its emails first (up to 25 seconds).
+    stop_grace_period: 30s
     ports:
       # Reachable from this machine only. Put a reverse proxy (see the README) in front for the public.
       # To publish the port directly on every interface, change it to "8080:8080" on purpose.

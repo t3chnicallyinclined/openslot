@@ -1,0 +1,503 @@
+//! Telling people: what follows a booking or a cancellation (the calendar event and the emails), the
+//! reminders, and the once-a-minute chores.
+//!
+//! Never logged: names, emails, phone numbers, notes, cancel tokens, SMTP or Google credentials.
+
+use std::time::Duration;
+
+use chrono::Utc;
+use lettre::message::MultiPart;
+
+use crate::booking::{self, Booking};
+use crate::gcal;
+use crate::mail::{self, Mailer};
+use crate::store::Booked;
+use crate::web::{App, Shared};
+
+/// The invitation or plain text for one booking mail. When Google holds the event it has already sent its
+/// own invite, so ours is plain and nobody gets two.
+fn booking_parts(
+    app: &App,
+    m: &Mailer,
+    b: &Booking,
+    uid: &str,
+    text: String,
+    for_owner: bool,
+) -> MultiPart {
+    if b.invited {
+        return mail::plain(text);
+    }
+    let ics = if for_owner {
+        b.ics(&app.cfg, uid, &m.sender(), &m.owner(), true)
+    } else {
+        b.ics(&app.cfg, uid, &m.owner(), &b.email, false)
+    };
+    mail::invitation(text, ics, "REQUEST")
+}
+
+/// Finishes a booking whose slot is already held under `token`: the calendar event, then the owner's
+/// email, then the visitor's. `b` comes back saying what happened (invited by Google, the video link).
+///
+/// `Err` means the owner could not be told by any route; the slot has been given back.
+pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Result<(), ()> {
+    let cfg = &app.cfg;
+    let cancel_url = cfg.cancel_url(token);
+
+    // Google first, so both emails can say what happened. If it fails the booking still goes ahead on
+    // the emailed invite (and the standing link, if one is set).
+    let mut event = String::new();
+    if let Some(google) = &app.google {
+        let new = gcal::NewEvent {
+            start: b.start,
+            minutes: cfg.minutes,
+            attendee: &b.email,
+            summary: &booking::summary(cfg),
+            description: &b.event_description(cfg, &cancel_url),
+            location: if b.phone_call { "Phone call" } else { "" },
+            tz: cfg.tz.name(),
+            meet: !b.phone_call,
+            request_id: token,
+        };
+        match google.create(&new).await {
+            Ok(made) => {
+                event = made.id;
+                b.invited = true;
+                if !b.phone_call {
+                    b.meet = made.meet; // a fresh link, or none: never the standing one on a Google invite
+                }
+                let (id, link, phone) = (event.clone(), b.meet.clone(), b.phone_call);
+                app.store
+                    .update(token, |r| {
+                        r.event = id;
+                        r.uid.clear();
+                        if !phone {
+                            r.meet = link;
+                        }
+                    })
+                    .await;
+            }
+            Err(e) => tracing::error!(error = %e, outcome = "google_failed", "book"),
+        }
+    }
+    let b = &*b;
+
+    match &app.mailer {
+        Some(m) => {
+            let told = m
+                .tell_owner(
+                    Some((&b.name, &b.email)),
+                    b.owner_subject(cfg),
+                    booking_parts(app, m, b, uid, b.owner_body(cfg, &cancel_url), true),
+                )
+                .await;
+            if let Err(class) = told {
+                tracing::error!(error = %class, outcome = "smtp_failed", "book");
+                // With the event on the owner's calendar and the visitor invited, the call is booked anyway.
+                if !b.invited {
+                    undo(app, token, &event).await;
+                    return Err(());
+                }
+            }
+            // The visitor's copy carries only fixed text and the time, so the form can't be used to
+            // mail arbitrary words to a stranger.
+            let told = m
+                .tell_visitor(
+                    &b.email,
+                    b.visitor_subject(cfg),
+                    booking_parts(app, m, b, uid, b.visitor_body(cfg, &cancel_url), false),
+                )
+                .await;
+            match told {
+                Ok(()) => tracing::info!(outcome = "booked", "book"),
+                Err(class) => {
+                    tracing::warn!(error = %class, outcome = "booked_no_confirmation", "book");
+                }
+            }
+        }
+        None if app.google.is_none() => tracing::warn!(
+            outcome = "booked_no_email",
+            "booking saved, but no email is configured so nobody was told"
+        ),
+        None => tracing::info!(outcome = "booked_no_email", "book"),
+    }
+    app.store.update(token, |r| r.pending = false).await;
+    Ok(())
+}
+
+/// Gives the slot back (and removes any Google event) when a booking cannot be completed.
+async fn undo(app: &App, token: &str, event: &str) {
+    if let Err(e) = app.store.cancel(token, 0).await {
+        tracing::error!(error = %e, outcome = "persist_failed", "book");
+    }
+    if let (Some(g), false) = (&app.google, event.is_empty())
+        && let Err(e) = g.delete(event).await
+    {
+        tracing::error!(error = %e, outcome = "google_failed", "book");
+    }
+}
+
+/// After a call has been taken off the list: removes the Google event and tells both sides.
+pub async fn cancelled(app: &App, b: &Booked) {
+    let cfg = &app.cfg;
+    if let (Some(google), false) = (&app.google, b.event.is_empty())
+        && let Err(e) = google.delete(&b.event).await
+    {
+        tracing::error!(error = %e, outcome = "google_failed", "cancel");
+    }
+    let Some(m) = &app.mailer else {
+        return;
+    };
+    // With an emailed invitation out there, the cancellation withdraws it from both calendars.
+    let withdraw = |text: String, organizer: &str, attendee: &str| {
+        if b.uid.is_empty() {
+            mail::plain(text)
+        } else {
+            let ics = booking::withdrawal(cfg, b, organizer, attendee);
+            mail::invitation(text, ics, "CANCEL")
+        }
+    };
+    let (sender, owner) = (m.sender(), m.owner());
+    let told = m
+        .tell_owner(
+            Some(("", &b.email)),
+            booking::cancel_owner_subject(cfg, b),
+            withdraw(booking::cancel_owner_body(cfg, b), &sender, &owner),
+        )
+        .await;
+    if let Err(e) = told {
+        tracing::warn!(error = %e, outcome = "owner_not_told", "cancel");
+    }
+    let told = m
+        .tell_visitor(
+            &b.email,
+            booking::cancel_visitor_subject(cfg, b),
+            withdraw(booking::cancel_visitor_body(cfg, b), &owner, &b.email),
+        )
+        .await;
+    if let Err(e) = told {
+        tracing::warn!(error = %e, outcome = "visitor_not_told", "cancel");
+    }
+}
+
+/// One reminder per booking, `REMINDER_HOURS` before the call. The flag is saved before sending, so a
+/// restart (or a failed send) never produces a second one.
+async fn send_due_reminders(app: &App) {
+    let (Some(m), cfg) = (&app.mailer, &app.cfg) else {
+        return;
+    };
+    let due = app
+        .store
+        .due_reminders(Utc::now().timestamp(), cfg.reminder_hours);
+    for b in due {
+        // cancelled since the list was made: nothing to remind
+        if !app.store.update(&b.token, |r| r.reminded = true).await {
+            continue;
+        }
+        let body = booking::reminder_body(cfg, &b, &cfg.cancel_url(&b.token));
+        let told = m
+            .tell_visitor(
+                &b.email,
+                booking::reminder_subject(cfg, &b),
+                mail::plain(body),
+            )
+            .await;
+        match told {
+            Ok(()) => tracing::info!(outcome = "sent", "reminder"),
+            Err(e) => tracing::warn!(error = %e, outcome = "not_sent", "reminder"),
+        }
+    }
+}
+
+/// What `spawn_background` does first. A call whose booking was cut short (the server was killed between holding the slot and
+/// sending the emails) is not left for nobody to notice. The owner is told to check with the visitor.
+#[cfg(test)]
+pub async fn recover(app: &App) {
+    tell_unfinished(app, app.store.unfinished(Utc::now().timestamp())).await;
+}
+
+async fn tell_unfinished(app: &App, unfinished: Vec<Booked>) {
+    let cfg = &app.cfg;
+    for b in unfinished {
+        tracing::warn!(outcome = "unfinished", "book");
+        if let Some(m) = &app.mailer {
+            let body = booking::unfinished_body(cfg, &b, &cfg.cancel_url(&b.token));
+            let told = m
+                .tell_owner(
+                    Some((&b.name, &b.email)),
+                    booking::unfinished_subject(cfg, &b),
+                    mail::plain(body),
+                )
+                .await;
+            if let Err(e) = told {
+                // left marked, so the next start tries again
+                tracing::error!(error = %e, outcome = "owner_not_told", "book");
+                continue;
+            }
+        }
+        app.store.update(&b.token, |r| r.pending = false).await;
+    }
+}
+
+/// The once-a-minute chores: forget calls more than a week past (and rewrite the file), send reminders.
+pub async fn background_tick(app: &App) {
+    app.store.prune(Utc::now().timestamp()).await;
+    send_due_reminders(app).await;
+}
+
+/// Runs the chores for as long as the server does.
+pub fn spawn_background(app: &Shared) {
+    let app = app.clone();
+    // Listed now, before the first request can be served, so a booking made right after the start is
+    // not mistaken for one that was cut short.
+    let unfinished = app.store.unfinished(Utc::now().timestamp());
+    tokio::spawn(async move {
+        tell_unfinished(&app, unfinished).await;
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        // after a stall, carry on at the usual pace instead of catching up in a burst
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut n = 0u32;
+        loop {
+            tick.tick().await;
+            background_tick(&app).await;
+            n += 1;
+            if n.is_multiple_of(10) {
+                app.prune_limiters();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Limits;
+    use crate::testutil::{FakeSmtp, TempDir, app, booked, open_starts, send};
+    use crate::web::router;
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use std::convert::Infallible;
+
+    const QUICK: Duration = Duration::from_millis(0);
+
+    /// One header line of a message.
+    fn header<'a>(mail: &'a str, name: &str) -> &'a str {
+        mail.lines()
+            .find(|l| l.starts_with(name) && l[name.len()..].starts_with(':'))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_booking_and_its_cancellation_mail_both_sides() {
+        let dir = TempDir::new("mail");
+        let smtp = FakeSmtp::start(QUICK).await;
+        let app = app(
+            &dir,
+            &[
+                ("BUSINESS_NAME", "Acme"),
+                ("PUBLIC_URL", "https://book.example.com"),
+            ],
+            Some(smtp.port),
+            Limits::default(),
+        );
+        let router = router(app.clone());
+        let start = open_starts(&router).await[0].clone();
+        let (st, _, r) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.5",
+            &[],
+            json!({"start": start, "name": "Zed Quux", "email": "zed@example.com", "mode": "phone",
+                   "phone": "555 0100 4242", "note": "NOTE-MARKER"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(r["email"], json!(true));
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 2);
+        // the owner first, with what was typed and a reply address; then the visitor, without it
+        let (owner, visitor) = (&mail[0], &mail[1]);
+        assert!(owner.contains("To: owner@example.com") && owner.contains("NOTE-MARKER"));
+        let reply_to = header(owner, "Reply-To");
+        assert!(
+            reply_to.contains("Zed Quux") && reply_to.contains("<zed@example.com>"),
+            "{reply_to}"
+        );
+        assert!(owner.contains("METHOD:REQUEST") && owner.contains("invite.ics"));
+        assert!(visitor.contains("To: zed@example.com"));
+        let (from, reply_to) = (header(visitor, "From"), header(visitor, "Reply-To"));
+        assert!(
+            from.contains("Acme") && from.contains("<booking@example.com>"),
+            "{from}"
+        );
+        assert!(reply_to.contains("<owner@example.com>"), "{reply_to}");
+        assert!(!visitor.contains("NOTE-MARKER") && !visitor.contains("Quux"));
+        assert!(!visitor.contains("4242"));
+        // the server introduces itself by the site's name
+        assert!(smtp.hellos().iter().all(|h| h == "EHLO book.example.com"));
+        // nothing is left marked unfinished, and nothing typed stays in the file once it was mailed
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(
+            !saved.contains("pending") && !saved.contains("NOTE-MARKER"),
+            "{saved}"
+        );
+
+        // cancelling withdraws the invitation from both calendars
+        let token = serde_json::from_str::<serde_json::Value>(&saved).unwrap()[0]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/cancel",
+            "203.0.113.5",
+            &[],
+            json!({"token": token, "confirm": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 4);
+        assert!(mail[2].contains("To: owner@example.com") && mail[2].contains("METHOD:CANCEL"));
+        assert!(mail[3].contains("To: zed@example.com") && mail[3].contains("METHOD:CANCEL"));
+        assert!(!mail[3].contains("Quux"));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_goes_away_still_gets_its_booking_finished() {
+        let dir = TempDir::new("dropped");
+        let smtp = FakeSmtp::start(Duration::from_millis(400)).await;
+        let app = app(&dir, &[], Some(smtp.port), Limits::default());
+        let router = router(app.clone());
+        let start = open_starts(&router).await[0].clone();
+        let request = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.6",
+            &[],
+            json!({"start": start, "name": "A", "email": "a@example.com", "mode": "video"}),
+        );
+        // the visitor closes the tab while the first email is still being sent
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), request)
+                .await
+                .is_err()
+        );
+        // the owner and the visitor are told all the same
+        let mail = smtp.wait_for(2).await;
+        assert!(mail[0].contains("To: owner@example.com"));
+        assert!(mail[1].contains("To: a@example.com"));
+        app.jobs.idle().await;
+        assert_eq!(app.store.starts().len(), 1, "the slot is held");
+        assert!(app.store.unfinished(0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_booking_nobody_could_be_told_about_is_given_back() {
+        let dir = TempDir::new("nomail");
+        // a port where no mail server listens
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let router = router(app(&dir, &[], Some(port), Limits::default()));
+        let start = open_starts(&router).await[0].clone();
+        let (st, _, r) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.7",
+            &[],
+            json!({"start": start, "name": "A", "email": "a@example.com", "mode": "video"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{r}");
+        assert!(
+            open_starts(&router).await.contains(&start),
+            "the slot is free again"
+        );
+        assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), "[]");
+    }
+
+    #[tokio::test]
+    async fn a_booking_cut_short_by_a_stop_is_reported_to_the_owner_at_the_next_start() {
+        let dir = TempDir::new("recover");
+        let smtp = FakeSmtp::start(QUICK).await;
+        let app = app(&dir, &[], Some(smtp.port), Limits::default());
+        let soon = Utc::now().timestamp() + 86_400;
+        let held = Booked {
+            start: soon,
+            name: "Zed".into(),
+            pending: true,
+            ..booked()
+        };
+        let done = Booked {
+            start: soon + 3600,
+            token: "f".repeat(32),
+            ..booked()
+        };
+        for b in [held, done] {
+            app.store
+                .reserve(b, 0, |_| Ok::<(), Infallible>(()))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        recover(&app).await;
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 1, "only the unfinished one");
+        assert!(mail[0].contains("Subject: Please check:") && mail[0].contains("Zed"));
+        assert!(mail[0].contains("To: owner@example.com"));
+        // once told, it is not reported again
+        recover(&app).await;
+        assert_eq!(smtp.messages().len(), 1);
+        assert!(
+            !std::fs::read_to_string(dir.file())
+                .unwrap()
+                .contains("pending")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reminder_goes_out_once() {
+        let dir = TempDir::new("reminder");
+        let smtp = FakeSmtp::start(QUICK).await;
+        let app = app(&dir, &[], Some(smtp.port), Limits::default());
+        let soon = Booked {
+            start: Utc::now().timestamp() + 3600,
+            ..booked()
+        };
+        app.store
+            .reserve(soon, 0, |_| Ok::<(), Infallible>(()))
+            .await
+            .unwrap()
+            .unwrap();
+        background_tick(&app).await;
+        background_tick(&app).await;
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 1);
+        assert!(mail[0].contains("Subject: Reminder:") && mail[0].contains("To: a@b.co"));
+    }
+
+    #[tokio::test]
+    async fn the_background_tick_forgets_old_calls() {
+        let dir = TempDir::new("tick");
+        let app = app(&dir, &[], None, Limits::default());
+        let now = Utc::now().timestamp();
+        let old = Booked {
+            start: now - 8 * 86_400,
+            ..booked()
+        };
+        app.store
+            .reserve(old, now - 9 * 86_400, |_| Ok::<(), Infallible>(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.store.starts().len(), 1);
+        background_tick(&app).await;
+        assert!(app.store.starts().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), "[]");
+    }
+}

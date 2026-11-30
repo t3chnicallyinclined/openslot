@@ -64,31 +64,6 @@ impl Limiter {
         true
     }
 
-    /// Whether `ip` is under the limit, without counting a hit.
-    pub fn has_room(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        hits.get(&bucket(ip)).is_none_or(|q| {
-            q.iter()
-                .filter(|t| now.duration_since(**t) < self.window)
-                .count()
-                < self.max
-        })
-    }
-
-    /// Counts a hit without checking the limit.
-    pub fn record(&self, ip: IpAddr) {
-        let now = Instant::now();
-        let key = bucket(ip);
-        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if !hits.contains_key(&key) && hits.len() >= self.cap {
-            self.make_room(&mut hits, now);
-        }
-        let q = hits.entry(key).or_default();
-        self.expire(q, now);
-        q.push_back(now);
-    }
-
     fn expire(&self, q: &mut VecDeque<Instant>, now: Instant) {
         while q
             .front()
@@ -187,16 +162,5 @@ mod tests {
         }
         // the newest client is still remembered
         assert!(!l.allow(IpAddr::from([10, 3, 231, 1])));
-    }
-
-    #[test]
-    fn has_room_and_record_count_separately_from_allow() {
-        let l = Limiter::new(2, Duration::from_secs(3600));
-        let k = ip("0.0.0.0");
-        assert!(l.has_room(k));
-        l.record(k);
-        assert!(l.has_room(k));
-        l.record(k);
-        assert!(!l.has_room(k));
     }
 }

@@ -537,15 +537,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-
-    fn cfg(pairs: &[(&str, &str)]) -> Result<Config, String> {
-        let m: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        Config::from_lookup(&|k| m.get(k).cloned())
-    }
+    use crate::testutil::try_config as cfg;
 
     fn err(pairs: &[(&str, &str)]) -> String {
         match cfg(pairs) {

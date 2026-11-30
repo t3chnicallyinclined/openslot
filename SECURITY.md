@@ -14,8 +14,8 @@ Fixes are released as a new version tag. Only the latest release is supported.
 In one JSON file (`BOOK_FILE`, `/data/bookings.json` in Docker), for each call:
 
 - the start time, the visitor's name and email address, and the secret cancel token;
-- the visitor's time zone name, a flag that says the reminder was sent, and whether the call is
-  video or phone;
+- the visitor's time zone name, a flag that says the reminder was sent, a flag that is set only for
+  the few seconds a booking takes to finish, and whether the call is video or phone;
 - the Google Calendar event id and invite id, if Google or email invites are on;
 - the video link used for the call, if there is one.
 

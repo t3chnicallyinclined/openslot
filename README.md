@@ -229,17 +229,17 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
  "mode":"phone","phone":"+1 555 010 0199","note":"Optional text","zone":"Europe/Paris","website":""}
 ```
 
-`mode` is `video` or `phone` (optional if only one is on). `phone` is needed for phone calls. `zone` is the visitor's IANA time zone, used to write times in their email (a missing or unknown zone falls back to the host's). `website` is a honeypot and must stay empty. Answers: `200` with `{"ok":true,"message":"Booked.","when":"...","how":"...","email":true}`, `400` with a message naming the field, `409` if the time is no longer free (or that address already has an upcoming call), `429` when rate limited.
+`mode` is `video` or `phone` (optional if only one is on). `phone` is needed for phone calls. `zone` is the visitor's IANA time zone, used to write times in their email (a missing or unknown zone falls back to the host's). `website` is a honeypot and must stay empty. Answers: `200` with `{"ok":true,"message":"Booked.","when":"...","how":"...","email":true}`, `400` with a message naming the field, `409` if the time is no longer free (or that address already has an upcoming call), `429` when rate limited, and `503` if the booking could not be saved or nobody could be told about it (then nothing is booked and the time stays open).
 
-**`POST /api/cancel`** with `{"token":"..."}` returns which call the token is for and changes nothing. With `{"token":"...","confirm":true}` it cancels the call. The token is the one in the cancel link (`/?cancel=<token>`). Answers `200`, or `404` if no upcoming call matches.
+**`POST /api/cancel`** with `{"token":"..."}` returns which call the token is for and changes nothing. With `{"token":"...","confirm":true}` it cancels the call. The token is the one in the cancel link (`/?cancel=<token>`). Answers `200`, `404` if no upcoming call matches, or `503` if the change could not be saved (then the call is still booked).
 
 **`GET /healthz`** returns `ok`.
 
-Limits: 6 booking attempts per address per hour (an IPv6 address counts as its /64), 60 slot reads per minute, 20 cancel requests per ten minutes, and `MAX_BOOKINGS_PER_HOUR` (default 20) new bookings per hour in total, which answers `429` for everyone once it is reached. A request must send its headers within 10 seconds and its body within 10 seconds, and no request may take longer than 90 seconds. Every `/api` answer carries `Cache-Control: no-store`.
+Limits: 6 booking attempts per address per hour (an IPv6 address counts as its /64), 60 slot reads per minute, 20 cancel requests per ten minutes, and `MAX_BOOKINGS_PER_HOUR` (default 20) new bookings per hour in total, which answers `429` for everyone once it is reached. A request must send its headers within 10 seconds and its body within 10 seconds, and no request may take longer than 90 seconds. Every `/api` answer carries `Cache-Control: no-store`. The page's own files carry an `ETag`, so a browser that already has them is answered `304` with no body.
 
 ## What it stores
 
-One JSON file (`BOOK_FILE`), rewritten whole each time it changes. For each upcoming call:
+One JSON file (`BOOK_FILE`), rewritten whole each time it changes (a new file is written, synced to disk and then swapped in, so a crash never leaves half a file). For each upcoming call:
 
 ```json
 [{"start":1796050800,"email":"ada@example.com","name":"Ada","token":"3f9c...32 hex characters",
@@ -247,7 +247,7 @@ One JSON file (`BOOK_FILE`), rewritten whole each time it changes. For each upco
 ```
 
 - The start time, the visitor's name and email, and the secret cancel token.
-- A few small extras so later emails are right: the visitor's time zone name, whether the call is by phone, the video link, a "reminder sent" flag, and the ids of the Google event or emailed invite (so a cancel can remove them).
+- A few small extras so later emails are right: the visitor's time zone name, whether the call is by phone, the video link, a "reminder sent" flag, a "still being booked" flag that is there only for the few seconds until the emails are out, and the ids of the Google event or emailed invite (so a cancel can remove them).
 - Only if there is neither email nor Google, the phone number and note too, because otherwise nobody could read them.
 
 A call is removed from the file when it is cancelled, and a call that has finished is removed within a minute of being more than seven days past (the server checks once a minute and rewrites the file when it removes something). Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log, and neither is the text of any mail server or Google error (only a status code or error class). See [SECURITY.md](SECURITY.md).
@@ -261,6 +261,13 @@ A call is removed from the file when it is cancelled, and a call that has finish
 
 A file that exists but cannot be read stops the program at start, so a damaged file is never silently replaced by an empty one.
 
+### One server per file, and stopping it
+
+- **One server.** Next to the bookings file the server keeps an empty `bookings.json.lock` and holds a lock on it while it runs. A second server pointed at the same file refuses to start, because two of them would undo each other's bookings. (`openslot check` only reads, so it works while the server runs.)
+- **Stopping.** When it is told to stop (`docker stop`, Ctrl-C, a `SIGTERM`), it takes no new connections, answers the requests in progress and sends the emails of any booking it has already made, then exits. That takes a moment, 25 seconds at the very most, so give it 30 before anything kills it: the compose file here sets `stop_grace_period: 30s`, and 30 seconds is already the default in Kubernetes.
+- **If it is killed anyway** (a power cut, a kill after too short a wait) while a booking was half made, the time stays held and the next start emails you a "Please check" message with that visitor's name and address, because their confirmation may not have gone out.
+- **If the disk is full or read-only**, a booking or cancellation that cannot be written is refused with an error. The visitor is never told "booked" for a call that would be forgotten at the next restart.
+
 ## What it doesn't do
 
 - One host and one kind of call. No team calendars, no round-robin, no several event types.
@@ -271,6 +278,8 @@ A file that exists but cannot be read stops the program at start, so a damaged f
 - It does not send an SMS.
 
 ## Develop
+
+Needs Rust 1.89 or newer.
 
 ```sh
 cargo test

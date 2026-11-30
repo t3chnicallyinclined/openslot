@@ -23,6 +23,9 @@ const API_URL: &str = "https://www.googleapis.com/calendar/v3";
 /// Busy times are looked up at most this often.
 const BUSY_CACHE: Duration = Duration::from_secs(60);
 
+/// A look for a Meet link that is still being made is cut short: the booking does not wait on it.
+const LOOK_PATIENCE: Duration = Duration::from_secs(3);
+
 type BusyCache = tokio::sync::Mutex<Option<(Instant, Vec<(i64, i64)>)>>;
 
 pub struct Google {
@@ -220,11 +223,12 @@ impl Google {
             .filter(|t| !t.is_empty())
             .ok_or("token: none in reply")?
             .to_owned();
+        // Bounded both ways: a huge value from the reply must not overflow the clock arithmetic below.
         let life = v["expires_in"]
             .as_u64()
             .unwrap_or(600)
             .saturating_sub(120)
-            .max(30);
+            .clamp(30, 86_400);
         *access = Some((token.clone(), Instant::now() + Duration::from_secs(life)));
         Ok(token)
     }
@@ -306,7 +310,8 @@ impl Google {
             }
             tokio::time::sleep(self.poll).await;
             let url = format!("{}/{}", self.events_url(), segment(&id));
-            if let Ok((200, again)) = self.call(self.http.get(url), "look").await {
+            let look = self.http.get(url).timeout(LOOK_PATIENCE);
+            if let Ok((200, again)) = self.call(look, "look").await {
                 meet = serde_json::from_slice::<Value>(&again)
                     .map(|e| meet_link(&e))
                     .unwrap_or_default();
@@ -392,6 +397,8 @@ mod tests {
         busy_calls: AtomicUsize,
         /// Refuse the refresh token.
         revoked: bool,
+        /// Give a token that claims to last longer than the clock can count.
+        endless: bool,
         /// Answer the insert without a link, and give it on the second look.
         slow_link: bool,
         /// Answer freeBusy with an error.
@@ -409,6 +416,8 @@ mod tests {
                     assert!(body.contains("grant_type=refresh_token") && body.contains("refresh_token=s3cret-refresh"));
                     if f.revoked {
                         (StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#)
+                    } else if f.endless {
+                        (StatusCode::OK, r#"{"access_token":"at1","expires_in":18446744073709551615}"#)
                     } else {
                         (StatusCode::OK, r#"{"access_token":"at1","expires_in":3600}"#)
                     }
@@ -559,6 +568,18 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn an_absurd_token_lifetime_is_cut_down_not_added_to_the_clock() {
+        let fake = Arc::new(Fake {
+            endless: true,
+            ..Default::default()
+        });
+        let g = serve(fake.clone()).await;
+        g.create(&event(false)).await.unwrap();
+        g.delete("ev1").await.unwrap();
+        assert_eq!(fake.tokens.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -8,11 +8,15 @@ mod auth;
 mod booking;
 mod config;
 mod gcal;
+mod http;
 mod ics;
 mod limiter;
 mod mail;
+mod notify;
 mod schedule;
 mod store;
+#[cfg(test)]
+mod testutil;
 mod web;
 
 use std::process::ExitCode;
@@ -58,18 +62,28 @@ fn config_error(e: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn open_store(cfg: &Config) -> Result<Taken, String> {
-    Taken::load(cfg.book_file.clone()).map_err(|e| format!("BOOK_FILE: {e}"))
+/// Logs go to standard error. `RUST_LOG` sets the detail: a level (`debug`), or levels per module
+/// (`warn,openslot=debug`).
+fn start_logging() {
+    use tracing_subscriber::prelude::*;
+    let levels = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| v.parse::<tracing_subscriber::filter::Targets>().ok())
+        .unwrap_or_else(|| {
+            tracing_subscriber::filter::Targets::new().with_default(tracing::Level::INFO)
+        });
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(std::io::stderr),
+        )
+        .with(levels)
+        .init();
 }
 
 async fn serve() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .init();
+    start_logging();
 
     let cfg = match Config::from_env() {
         Ok(c) => c,
@@ -80,11 +94,16 @@ async fn serve() -> ExitCode {
     {
         return config_error(&format!("BOOK_FILE: cannot create {}: {e}", dir.display()));
     }
-    let taken = match open_store(&cfg) {
+    let taken = match Taken::open(cfg.book_file.clone()) {
         Ok(t) => t,
-        Err(e) => return config_error(&e),
+        Err(e) => return config_error(&format!("BOOK_FILE: {e}")),
     };
-    let mailer = match cfg.smtp.as_ref().map(mail::Mailer::new).transpose() {
+    let mailer = match cfg
+        .smtp
+        .as_ref()
+        .map(|s| mail::Mailer::new(s, &cfg))
+        .transpose()
+    {
         Ok(m) => m,
         Err(e) => return config_error(&e),
     };
@@ -109,17 +128,18 @@ async fn serve() -> ExitCode {
 
     let bind = cfg.bind;
     let (tz, public) = (cfg.tz.name(), cfg.public_url.clone());
-    let app = match web::App::new(cfg, mailer, google, taken, web::Limits::default()) {
+    let app = match web::App::new(cfg, mailer, google, taken, http::Limits::default()) {
         Ok(a) => a,
         Err(e) => return config_error(&e),
     };
-    app.spawn_background();
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(e) => return config_error(&format!("BIND: cannot listen on {bind}: {e}")),
     };
+    notify::spawn_background(&app);
     tracing::info!(%bind, timezone = tz, public_url = %public, "listening");
-    web::serve(listener, app, shutdown()).await;
+    http::serve(listener, app, shutdown()).await;
+    tracing::info!("stopped");
     ExitCode::SUCCESS
 }
 
@@ -131,13 +151,13 @@ async fn shutdown() {
         _ = async { match term { Ok(mut t) => { t.recv().await; } Err(_) => std::future::pending().await } } => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    tracing::info!("shutting down");
+    tracing::info!("stopping: finishing what is in progress");
 }
 
 #[cfg(not(unix))]
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("shutting down");
+    tracing::info!("stopping: finishing what is in progress");
 }
 
 fn check() -> ExitCode {
@@ -225,18 +245,21 @@ fn check() -> ExitCode {
         }
     );
     let mut failed = false;
-    match open_store(&cfg) {
-        Ok(t) => println!(
-            "Bookings file: {} ({} upcoming)",
-            cfg.book_file.display(),
-            t.upcoming(now.timestamp())
-        ),
-        Err(e) => {
-            println!("Bookings file: PROBLEM: {e}");
-            failed = true;
+    let starts = match Taken::load(cfg.book_file.clone()) {
+        Ok(t) => {
+            println!(
+                "Bookings file: {} ({} upcoming)",
+                cfg.book_file.display(),
+                t.upcoming(now.timestamp())
+            );
+            t.starts()
         }
-    }
-    let starts = open_store(&cfg).map(|t| t.starts()).unwrap_or_default();
+        Err(e) => {
+            println!("Bookings file: PROBLEM: BOOK_FILE: {e}");
+            failed = true;
+            Vec::new()
+        }
+    };
     let next: Vec<_> = cfg
         .schedule
         .offered(now, &starts, &[])

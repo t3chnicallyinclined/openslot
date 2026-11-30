@@ -5,15 +5,25 @@ use std::time::Duration;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::config::Smtp;
+use crate::config::{Config, Smtp};
+
+/// The longest one message may take to hand over, start to finish.
+const SEND_PATIENCE: Duration = Duration::from_secs(15);
 
 pub struct Mailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
-    pub from: Mailbox,
-    pub to: Mailbox,
+    /// The server's own address (`MAIL_FROM`).
+    from: Mailbox,
+    /// The owner (`MAIL_TO`).
+    to: Mailbox,
+    /// The visitor's mail comes from the business, by name, and answers go to the host.
+    business: String,
+    host: String,
 }
+
 /// How the connection to the SMTP server is protected.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Security {
@@ -59,7 +69,7 @@ pub fn error_class(e: &lettre::transport::smtp::Error) -> String {
 }
 
 impl Mailer {
-    pub fn new(cfg: &Smtp) -> Result<Self, String> {
+    pub fn new(cfg: &Smtp, site: &Config) -> Result<Self, String> {
         let host_err = |e: lettre::transport::smtp::Error| format!("SMTP_HOST: {e}");
         let builder = match security(cfg.port, cfg.auth.is_some()) {
             Security::Implicit => {
@@ -78,24 +88,84 @@ impl Mailer {
             Some((user, pass)) => builder.credentials(Credentials::new(user.clone(), pass.clone())),
             None => builder,
         };
+        // Mail servers expect a real name in the greeting, not the library's placeholder.
+        let hello = match site.domain.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => ClientId::Ipv4(ip),
+            Ok(std::net::IpAddr::V6(ip)) => ClientId::Ipv6(ip),
+            Err(_) => ClientId::Domain(site.domain.clone()),
+        };
         let transport = builder
             .port(cfg.port)
-            .timeout(Some(Duration::from_secs(20)))
+            .hello_name(hello)
+            .timeout(Some(Duration::from_secs(10)))
             .build();
         Ok(Self {
             transport,
             from: cfg.from.clone(),
             to: cfg.to.clone(),
+            business: site.business.clone(),
+            host: site.host_label().to_owned(),
         })
     }
 
+    /// The server's own address, as text.
+    pub fn sender(&self) -> String {
+        self.from.email.to_string()
+    }
+
+    /// The owner's address, as text.
+    pub fn owner(&self) -> String {
+        self.to.email.to_string()
+    }
+
+    /// Mails the owner. A reply goes to the visitor (name, which may be empty, and address).
+    pub async fn tell_owner(
+        &self,
+        visitor: Option<(&str, &str)>,
+        subject: String,
+        body: MultiPart,
+    ) -> Result<(), String> {
+        let mut mail = Message::builder()
+            .from(self.from.clone())
+            .to(self.to.clone())
+            .subject(subject);
+        if let Some((name, email)) = visitor
+            && let Ok(address) = email.parse::<Address>()
+        {
+            let name = Some(name.to_owned()).filter(|n| !n.is_empty());
+            mail = mail.reply_to(Mailbox::new(name, address));
+        }
+        self.send(mail.multipart(body)).await
+    }
+
+    /// Mails the visitor, from the business by name. A reply goes to the owner.
+    pub async fn tell_visitor(
+        &self,
+        email: &str,
+        subject: String,
+        body: MultiPart,
+    ) -> Result<(), String> {
+        let to = email.parse::<Address>().map_err(|_| "address")?;
+        let mail = Message::builder()
+            .from(Mailbox::new(
+                Some(self.business.clone()),
+                self.from.email.clone(),
+            ))
+            .to(Mailbox::new(None, to))
+            .reply_to(Mailbox::new(Some(self.host.clone()), self.to.email.clone()))
+            .subject(subject)
+            .multipart(body);
+        self.send(mail).await
+    }
+
     /// The error is a class and status code only: lettre's own text can repeat the recipient's address.
-    pub async fn send(&self, message: Message) -> Result<(), String> {
-        self.transport
-            .send(message)
-            .await
-            .map(|_| ())
-            .map_err(|e| error_class(&e))
+    async fn send(&self, mail: Result<Message, lettre::error::Error>) -> Result<(), String> {
+        let mail = mail.map_err(|_| "message could not be built")?;
+        match tokio::time::timeout(SEND_PATIENCE, self.transport.send(mail)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(error_class(&e)),
+            Err(_) => Err("smtp timeout".to_owned()),
+        }
     }
 }
 
@@ -165,11 +235,6 @@ mod tests {
         let raw = String::from_utf8(m.formatted()).unwrap();
         assert!(!raw.contains("\r\nBcc:"), "{raw}");
     }
-}
-
-#[cfg(test)]
-mod security_tests {
-    use super::*;
 
     #[test]
     fn a_login_always_means_tls() {
