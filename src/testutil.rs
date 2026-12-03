@@ -104,7 +104,11 @@ pub fn app(
     let cfg = config(&pairs);
     let mailer = cfg.smtp.as_ref().map(|s| Mailer::new(s, &cfg).unwrap());
     let store = Taken::load(file).unwrap();
-    App::new(cfg, mailer, None, store, limits).unwrap()
+    let caldav = cfg
+        .caldav
+        .as_ref()
+        .map(|c| crate::caldav::CalDav::from_config(c).unwrap());
+    App::new(cfg, mailer, None, caldav, store, limits).unwrap()
 }
 
 pub fn peer(ip: &str) -> SocketAddr {

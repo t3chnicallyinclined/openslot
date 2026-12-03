@@ -6,6 +6,7 @@
 
 mod auth;
 mod booking;
+mod caldav;
 mod config;
 mod gcal;
 mod http;
@@ -124,11 +125,21 @@ async fn serve() -> ExitCode {
             "email is not configured (set SMTP_HOST, MAIL_FROM and MAIL_TO): bookings are saved, but nobody is emailed and there are no reminders"
         ),
     }
+    let caldav = match cfg
+        .caldav
+        .as_ref()
+        .map(caldav::CalDav::from_config)
+        .transpose()
+    {
+        Ok(c) => c,
+        Err(e) => return config_error(&e),
+    };
     tracing::info!(on = google.is_some(), "google calendar");
+    tracing::info!(on = caldav.is_some(), "caldav calendar");
 
     let bind = cfg.bind;
     let (tz, public) = (cfg.tz.name(), cfg.public_url.clone());
-    let app = match web::App::new(cfg, mailer, google, taken, http::Limits::default()) {
+    let app = match web::App::new(cfg, mailer, google, caldav, taken, http::Limits::default()) {
         Ok(a) => a,
         Err(e) => return config_error(&e),
     };
@@ -230,6 +241,19 @@ fn check() -> ExitCode {
         }
     );
     println!(
+        "CalDAV:        {}",
+        match &cfg.caldav {
+            Some(c) => format!(
+                "on (events and busy times, calendar on {})",
+                reqwest::Url::parse(&c.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_default()
+            ),
+            None => "off".to_owned(),
+        }
+    );
+    println!(
         "Embedding:     {}",
         if cfg.frame_ancestors == "'none'" {
             "not allowed".to_owned()
@@ -278,9 +302,9 @@ fn check() -> ExitCode {
             println!("  {}", at.format("%A %B %-d, %-I:%M %p %Z"));
         }
     }
-    if cfg.google.is_some() {
+    if cfg.google.is_some() || cfg.caldav.is_some() {
         println!(
-            "\nGoogle busy times are not looked up by this command; they are applied when the server runs."
+            "\nCalendar busy times are not looked up by this command; they are applied when the server runs."
         );
     }
     if failed {

@@ -1,7 +1,7 @@
 //! Telling people: what follows a booking or a cancellation (the calendar event and the emails), the
 //! reminders, and the once-a-minute chores.
 //!
-//! Never logged: names, emails, phone numbers, notes, cancel tokens, SMTP or Google credentials.
+//! Never logged: names, emails, phone numbers, notes, cancel tokens, SMTP, Google or calendar credentials.
 
 use std::time::Duration;
 
@@ -9,13 +9,15 @@ use chrono::Utc;
 use lettre::message::MultiPart;
 
 use crate::booking::{self, Booking};
+use crate::caldav;
 use crate::gcal;
 use crate::mail::{self, Mailer};
 use crate::store::Booked;
 use crate::web::{App, Shared};
 
 /// The invitation or plain text for one booking mail. When Google holds the event it has already sent its
-/// own invite, so ours is plain and nobody gets two.
+/// own invite, so ours is plain and nobody gets two. The owner's is plain too when the call is already on
+/// their own calendar.
 fn booking_parts(
     app: &App,
     m: &Mailer,
@@ -24,7 +26,7 @@ fn booking_parts(
     text: String,
     for_owner: bool,
 ) -> MultiPart {
-    if b.invited {
+    if b.invited || (for_owner && b.on_calendar) {
         return mail::plain(text);
     }
     let ics = if for_owner {
@@ -78,6 +80,20 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
             }
             Err(e) => tracing::error!(error = %e, outcome = "google_failed", "book"),
         }
+    } else if let Some(calendar) = &app.caldav {
+        // The owner's own calendar. If it fails the owner gets the emailed invite instead.
+        let name = caldav::resource_name(uid);
+        match calendar
+            .put(&name, b.calendar_entry(cfg, uid, &cancel_url))
+            .await
+        {
+            Ok(()) => {
+                b.on_calendar = true;
+                event = name.clone();
+                app.store.update(token, |r| r.event = name).await;
+            }
+            Err(e) => tracing::error!(error = %e, outcome = "caldav_failed", "book"),
+        }
     }
     let b = &*b;
 
@@ -92,8 +108,8 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
                 .await;
             if let Err(class) = told {
                 tracing::error!(error = %class, outcome = "smtp_failed", "book");
-                // With the event on the owner's calendar and the visitor invited, the call is booked anyway.
-                if !b.invited {
+                // With the event on the owner's calendar, the call is booked anyway.
+                if !b.invited && !b.on_calendar {
                     undo(app, token, &event).await;
                     return Err(());
                 }
@@ -114,7 +130,7 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
                 }
             }
         }
-        None if app.google.is_none() => tracing::warn!(
+        None if app.google.is_none() && app.caldav.is_none() => tracing::warn!(
             outcome = "booked_no_email",
             "booking saved, but no email is configured so nobody was told"
         ),
@@ -124,7 +140,7 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
     Ok(())
 }
 
-/// Gives the slot back (and removes any Google event) when a booking cannot be completed.
+/// Gives the slot back (and removes any calendar event) when a booking cannot be completed.
 async fn undo(app: &App, token: &str, event: &str) {
     if let Err(e) = app.store.cancel(token, 0).await {
         tracing::error!(error = %e, outcome = "persist_failed", "book");
@@ -134,9 +150,14 @@ async fn undo(app: &App, token: &str, event: &str) {
     {
         tracing::error!(error = %e, outcome = "google_failed", "book");
     }
+    if let (Some(c), false) = (&app.caldav, event.is_empty())
+        && let Err(e) = c.delete(event).await
+    {
+        tracing::error!(error = %e, outcome = "caldav_failed", "book");
+    }
 }
 
-/// After a call has been taken off the list: removes the Google event and tells both sides.
+/// After a call has been taken off the list: removes the calendar event and tells both sides.
 pub async fn cancelled(app: &App, b: &Booked) {
     let cfg = &app.cfg;
     if let (Some(google), false) = (&app.google, b.event.is_empty())
@@ -144,12 +165,19 @@ pub async fn cancelled(app: &App, b: &Booked) {
     {
         tracing::error!(error = %e, outcome = "google_failed", "cancel");
     }
+    // The owner's own calendar entry is removed here; they were never sent an invitation to withdraw.
+    let on_calendar = app.caldav.is_some() && !b.event.is_empty();
+    if let (Some(calendar), true) = (&app.caldav, on_calendar)
+        && let Err(e) = calendar.delete(&b.event).await
+    {
+        tracing::error!(error = %e, outcome = "caldav_failed", "cancel");
+    }
     let Some(m) = &app.mailer else {
         return;
     };
     // With an emailed invitation out there, the cancellation withdraws it from both calendars.
-    let withdraw = |text: String, organizer: &str, attendee: &str| {
-        if b.uid.is_empty() {
+    let withdraw = |text: String, organizer: &str, attendee: &str, emailed: bool| {
+        if b.uid.is_empty() || !emailed {
             mail::plain(text)
         } else {
             let ics = booking::withdrawal(cfg, b, organizer, attendee);
@@ -161,7 +189,12 @@ pub async fn cancelled(app: &App, b: &Booked) {
         .tell_owner(
             Some(("", &b.email)),
             booking::cancel_owner_subject(cfg, b),
-            withdraw(booking::cancel_owner_body(cfg, b), &sender, &owner),
+            withdraw(
+                booking::cancel_owner_body(cfg, b),
+                &sender,
+                &owner,
+                !on_calendar,
+            ),
         )
         .await;
     if let Err(e) = told {
@@ -171,7 +204,7 @@ pub async fn cancelled(app: &App, b: &Booked) {
         .tell_visitor(
             &b.email,
             booking::cancel_visitor_subject(cfg, b),
-            withdraw(booking::cancel_visitor_body(cfg, b), &owner, &b.email),
+            withdraw(booking::cancel_visitor_body(cfg, b), &owner, &b.email, true),
         )
         .await;
     if let Err(e) = told {
@@ -362,6 +395,171 @@ mod tests {
         assert!(mail[2].contains("To: owner@example.com") && mail[2].contains("METHOD:CANCEL"));
         assert!(mail[3].contains("To: zed@example.com") && mail[3].contains("METHOD:CANCEL"));
         assert!(!mail[3].contains("Quux"));
+    }
+
+    #[tokio::test]
+    async fn with_a_caldav_calendar_the_call_goes_on_it_and_busy_times_are_hidden() {
+        use crate::caldav::tests::{Fake, serve};
+        use std::sync::Arc;
+
+        // the times a server with no calendar would offer: the first stays free, the second is busy
+        let plain = TempDir::new("caldav-plain");
+        let all = open_starts(&router(app(&plain, &[], None, Limits::default()))).await;
+        let (free, held) = (all[0].clone(), all[1].clone());
+        let held_stamp = chrono::DateTime::parse_from_rfc3339(&held)
+            .unwrap()
+            .with_timezone(&Utc)
+            .format("%Y%m%dT%H%M%SZ");
+        let fake = Arc::new(Fake {
+            busy_reply: Some(format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VFREEBUSY\r\nFREEBUSY:{held_stamp}/PT30M\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+            )),
+            ..Default::default()
+        });
+        let url = serve(fake.clone()).await;
+        let dir = TempDir::new("caldav");
+        let smtp = FakeSmtp::start(QUICK).await;
+        let app = app(
+            &dir,
+            &[
+                ("CALDAV_URL", &url),
+                ("CALDAV_USER", "sam"),
+                ("CALDAV_PASSWORD", "s3cret-pass"),
+                ("MEET_URL", "https://meet.example.com/room"),
+            ],
+            Some(smtp.port),
+            Limits::default(),
+        );
+        let router = router(app.clone());
+        let offered = open_starts(&router).await;
+        assert!(offered.contains(&free) && !offered.contains(&held));
+        let book = |start: &str| {
+            json!({"start": start, "name": "Zed Quux", "email": "zed@example.com", "mode": "video",
+                   "note": "NOTE-MARKER"})
+        };
+        // a busy time cannot be had by asking for it directly
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.5",
+            &[],
+            book(&held),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(fake.sent("PUT").is_empty());
+
+        let (st, _, r) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.5",
+            &[],
+            book(&free),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        // one entry on the calendar: the owner's words, addressed to nobody
+        let put = fake.sent("PUT");
+        assert_eq!(put.len(), 1);
+        let (path, entry) = (&put[0].0, put[0].1.replace("\r\n ", ""));
+        assert!(
+            path.starts_with("PUT /dav/cal/sam/default/") && path.ends_with(".ics"),
+            "{path}"
+        );
+        assert!(
+            entry.contains("SUMMARY:30-minute call: Zed Quux"),
+            "{entry}"
+        );
+        assert!(
+            entry.contains("zed@example.com")
+                && entry.contains("NOTE-MARKER")
+                && entry.contains("https://meet.example.com/room")
+                && entry.contains("?cancel=")
+        );
+        assert!(
+            !entry.contains("ATTENDEE")
+                && !entry.contains("METHOD")
+                && !entry.contains("ORGANIZER")
+        );
+        // the owner's email needs no invite (it is on the calendar); the visitor still gets theirs
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 2);
+        assert!(
+            mail[0].contains("To: owner@example.com") && mail[0].contains("It is on your calendar")
+        );
+        assert!(!mail[0].contains("METHOD:REQUEST") && !mail[0].contains("invite.ics"));
+        assert!(mail[1].contains("To: zed@example.com") && mail[1].contains("METHOD:REQUEST"));
+        assert!(!mail[1].contains("NOTE-MARKER"));
+
+        // cancelling takes the entry off the calendar and withdraws the visitor's invitation
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        let rows = serde_json::from_str::<serde_json::Value>(&saved).unwrap();
+        let name = rows[0]["event"].as_str().unwrap().to_owned();
+        assert!(path.ends_with(&format!("/{name}")), "{name}");
+        let token = rows[0]["token"].as_str().unwrap().to_owned();
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/cancel",
+            "203.0.113.5",
+            &[],
+            json!({"token": token, "confirm": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let gone = fake.sent("DELETE");
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, format!("DELETE /dav/cal/sam/default/{name}"));
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 4);
+        assert!(mail[2].contains("To: owner@example.com") && !mail[2].contains("METHOD:CANCEL"));
+        assert!(mail[3].contains("To: zed@example.com") && mail[3].contains("METHOD:CANCEL"));
+    }
+
+    #[tokio::test]
+    async fn if_the_caldav_calendar_refuses_the_owner_gets_the_emailed_invite() {
+        use crate::caldav::tests::{Fake, serve};
+        use std::sync::Arc;
+
+        let fake = Arc::new(Fake {
+            locked: true,
+            ..Default::default()
+        });
+        let url = serve(fake.clone()).await;
+        let dir = TempDir::new("caldav-down");
+        let smtp = FakeSmtp::start(QUICK).await;
+        let app = app(
+            &dir,
+            &[
+                ("CALDAV_URL", &url),
+                ("CALDAV_USER", "sam"),
+                ("CALDAV_PASSWORD", "s3cret-pass"),
+            ],
+            Some(smtp.port),
+            Limits::default(),
+        );
+        let router = router(app.clone());
+        let start = open_starts(&router).await[0].clone();
+        let (st, _, r) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.5",
+            &[],
+            json!({"start": start, "name": "A", "email": "a@example.com", "mode": "video"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 2);
+        assert!(mail[0].contains("METHOD:REQUEST") && mail[0].contains("The invite is attached"));
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(
+            !saved.contains("\"event\"") && !saved.contains("pending"),
+            "{saved}"
+        );
     }
 
     #[tokio::test]

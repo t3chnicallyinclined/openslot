@@ -33,7 +33,7 @@ Not using Docker? Download the binary from the releases page, or build it with `
 
 Two commands help while you set up:
 
-- `openslot check` reads your settings and prints a plain summary: hours, time zone, the next three open slots, whether email and Google are on. It never prints a secret.
+- `openslot check` reads your settings and prints a plain summary: hours, time zone, the next three open slots, whether email and a calendar are on. It never prints a secret.
 - `openslot --version` and `openslot --help`.
 
 ## Make it yours
@@ -127,6 +127,29 @@ There are two ways. With neither, the visitor is told you will send a link befor
 
 Busy times are looked up at most once a minute, and checked again for the one slot at the moment someone books. If Google cannot be reached, the page offers your normal hours and the problem is logged. A booking never fails because Google did: the emailed invite is used instead.
 
+## Use your own calendar (CalDAV)
+
+If you would rather not use Google, openslot can work with any calendar server that speaks CalDAV: the calendar that comes with a self-hosted mail suite, Nextcloud, Radicale, Baikal and others. It does two things:
+
+- Each booking is put on that calendar as an event, with the visitor's name, email, phone number and note in it. It is removed if the call is cancelled.
+- Times you are already busy on that calendar are hidden from the page.
+
+The visitor still gets their invite by email from openslot, so set up email as well. Your own email about the booking then says the call is on your calendar and carries no attachment.
+
+Set three values in `.env`:
+
+```sh
+CALDAV_URL=https://mail.example.com/dav/cal/you/default/
+CALDAV_USER=you@example.com
+CALDAV_PASSWORD=...
+```
+
+`CALDAV_URL` is the address of one calendar, not of the server. Your calendar app or your server's documentation shows it; it usually ends with the calendar's name. It must start with `https://`, because the password is sent to it. If your server offers app passwords, make one for openslot instead of using your main password.
+
+There is no video link from a calendar like this, so set `MEET_URL` if you take video calls. Use Google or CalDAV, not both.
+
+Busy times are asked for with the standard free/busy report, at most once a minute, and again for the one slot at the moment someone books. An event you marked as "free" does not hide a slot. If the calendar cannot be reached, the page offers your normal hours and the problem is logged. A booking never fails because the calendar did: you get the emailed invite instead.
+
 ## Put it on your site
 
 **As a link.** Point a button at your page, for example `https://book.example.com`.
@@ -189,6 +212,7 @@ Every setting is an environment variable. A bad value stops the program at start
 | `REMINDER_HOURS` | `24` | Reminder to the visitor this long before the call. `0` is off. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | none | Turn on Google Calendar. All three or none. Get them with `openslot google-auth`. |
 | `GOOGLE_CALENDAR` | `primary` | Which calendar to use. |
+| `CALDAV_URL`, `CALDAV_USER`, `CALDAV_PASSWORD` | none | Turn on your own CalDAV calendar. All three or none, and not together with Google. `CALDAV_URL` is the `https://` address of one calendar. |
 | `ACCENT_COLOR` | `#2563eb` | Button and highlight colour. |
 | `LOGO_URL` | none | An `https://` image shown at the top of the page. Visitors' browsers load it from that site. |
 | `HIDE_CREDIT` | `false` | `true` leaves the small "openslot" link off the page. |
@@ -247,8 +271,8 @@ One JSON file (`BOOK_FILE`), rewritten whole each time it changes (a new file is
 ```
 
 - The start time, the visitor's name and email, and the secret cancel token.
-- A few small extras so later emails are right: the visitor's time zone name, whether the call is by phone, the video link, a "reminder sent" flag, a "still being booked" flag that is there only for the few seconds until the emails are out, and the ids of the Google event or emailed invite (so a cancel can remove them).
-- Only if there is neither email nor Google, the phone number and note too, because otherwise nobody could read them.
+- A few small extras so later emails are right: the visitor's time zone name, whether the call is by phone, the video link, a "reminder sent" flag, a "still being booked" flag that is there only for the few seconds until the emails are out, and the ids of the calendar event or emailed invite (so a cancel can remove them).
+- Only if there is neither email nor a calendar, the phone number and note too, because otherwise nobody could read them.
 
 A call is removed from the file when it is cancelled, and a call that has finished is removed within a minute of being more than seven days past (the server checks once a minute and rewrites the file when it removes something). Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log, and neither is the text of any mail server or Google error (only a status code or error class). See [SECURITY.md](SECURITY.md).
 
@@ -256,6 +280,7 @@ A call is removed from the file when it is cancelled, and a call that has finish
 
 - **Your address.** The visitor sees your `MAIL_TO` address: it is the Reply-To on their emails and the organiser on the calendar invite. With Google on, they also see the address of the Google account that owns the calendar, as the organiser of the Google invite. Use an address you are happy to show.
 - **Google.** With Google on, the visitor's email address is sent to Google as a guest of the event, and Google sends them its own invite. The event title, time and the cancel link go with it. The visitor's name, phone number and note are not sent.
+- **Your own calendar.** With CalDAV on, the event on your calendar holds the visitor's name, email address, phone number, note and the cancel link, the same details as your email about the booking. They go to the server in `CALDAV_URL` and nowhere else.
 - **Your logo.** If you set `LOGO_URL`, the visitor's browser loads that image from the other site, which then sees their address and the page address. Leave it empty to load nothing from other origins. (The page's content security policy allows exactly that one origin for images.)
 - **Email.** Mail goes through the SMTP server you configure, so that provider sees it.
 
@@ -273,7 +298,7 @@ A file that exists but cannot be read stops the program at start, so a damaged f
 - One host and one kind of call. No team calendars, no round-robin, no several event types.
 - No payments.
 - No accounts or login for visitors.
-- It checks your busy times only through Google Calendar. Other calendars are not read.
+- It checks your busy times on one calendar: Google Calendar or one CalDAV calendar. Other calendars are not read.
 - One person can have one upcoming call at a time. Addresses that reach the same inbox count as one: a `+tag` is ignored, and for Gmail the dots are ignored and `googlemail.com` is the same as `gmail.com`. Addresses with a quoted part (`"like this"@example.com`) are refused.
 - It does not send an SMS.
 

@@ -1,6 +1,6 @@
 //! The built-in page and the JSON API.
 //!
-//! Never logged: names, emails, phone numbers, notes, cancel tokens, SMTP or Google credentials.
+//! Never logged: names, emails, phone numbers, notes, cancel tokens, SMTP, Google or calendar credentials.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::booking::{self, Booking};
+use crate::caldav::CalDav;
 use crate::config::Config;
 use crate::gcal::Google;
 use crate::http::{self, Jobs, Limits, client_ip, read_body, reply};
@@ -87,6 +88,7 @@ pub struct App {
     pub cfg: Config,
     pub mailer: Option<Mailer>,
     pub google: Option<Google>,
+    pub caldav: Option<CalDav>,
     pub store: Taken,
     /// Bookings and cancellations in progress: they finish even if their request goes away.
     pub jobs: Jobs,
@@ -116,6 +118,7 @@ impl App {
         cfg: Config,
         mailer: Option<Mailer>,
         google: Option<Google>,
+        caldav: Option<CalDav>,
         store: Taken,
         limits: Limits,
     ) -> Result<Shared, String> {
@@ -132,6 +135,7 @@ impl App {
             cfg,
             mailer,
             google,
+            caldav,
             store,
             jobs: Jobs::new(),
             book_limiter: Limiter::new(BOOKINGS_PER_HOUR, hour),
@@ -150,18 +154,29 @@ impl App {
         }))
     }
 
-    /// The owner's busy spans over the offered window, when Google is on.
+    /// The owner's busy spans over the offered window, when a calendar is on.
     async fn busy(&self, now: chrono::DateTime<Utc>) -> Vec<(i64, i64)> {
-        match &self.google {
-            Some(g) => {
-                g.busy_cached(
-                    now,
-                    now + chrono::Duration::days(self.cfg.schedule.days_ahead + 2),
-                )
-                .await
-            }
-            None => Vec::new(),
+        let to = now + chrono::Duration::days(self.cfg.schedule.days_ahead + 2);
+        match (&self.google, &self.caldav) {
+            (Some(g), _) => g.busy_cached(now, to).await,
+            (None, Some(c)) => c.busy_cached(now, to).await,
+            (None, None) => Vec::new(),
         }
+    }
+
+    /// The owner's busy spans over one slot, asked of the calendar now (the list above may be a minute
+    /// old). A calendar that cannot be asked counts as not busy.
+    async fn busy_now(&self, from: chrono::DateTime<Utc>) -> Vec<(i64, i64)> {
+        let to = from + chrono::Duration::minutes(self.cfg.minutes);
+        let (asked, outcome) = match (&self.google, &self.caldav) {
+            (Some(g), _) => (g.busy_fresh(from, to).await, "google_busy_failed"),
+            (None, Some(c)) => (c.busy_fresh(from, to).await, "caldav_busy_failed"),
+            (None, None) => return Vec::new(),
+        };
+        asked.unwrap_or_else(|e| {
+            tracing::error!(error = %e, outcome, "book");
+            Vec::new()
+        })
     }
 
     /// Forgets clients that have been quiet for a whole window.
@@ -330,17 +345,7 @@ async fn book(app: Shared, mut b: Booking) -> Response {
         tracing::info!(outcome = "not_offered", "book");
         return gone();
     }
-    // Google is asked afresh about this one slot (the list above may be a minute old).
-    let busy_now = match &app.google {
-        Some(g) => g
-            .busy_fresh(b.start, b.start + chrono::Duration::minutes(cfg.minutes))
-            .await
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, outcome = "google_busy_failed", "book");
-                Vec::new()
-            }),
-        None => Vec::new(),
-    };
+    let busy_now = app.busy_now(b.start).await;
     let Ok(token) = store::new_token() else {
         tracing::error!(outcome = "no_random", "book");
         return unavailable();
@@ -352,9 +357,9 @@ async fn book(app: Shared, mut b: Booking) -> Response {
         now.timestamp_nanos_opt().unwrap_or_default(),
         cfg.domain
     );
-    // With no email and no Google there is nowhere to send the phone number or note, so the file keeps
+    // With no email and no calendar there is nowhere to send the phone number or note, so the file keeps
     // them.
-    let keep = app.mailer.is_none() && app.google.is_none();
+    let keep = app.mailer.is_none() && app.google.is_none() && app.caldav.is_none();
     let booked = Booked {
         start,
         email: b.email.clone(),

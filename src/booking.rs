@@ -43,6 +43,8 @@ pub struct Booking {
     pub meet: String,
     /// Google Calendar holds the event and has sent the visitor its own invite.
     pub invited: bool,
+    /// The call is on the owner's own (CalDAV) calendar, so their email needs no invite attached.
+    pub on_calendar: bool,
 }
 
 /// Plausible, not RFC-complete: one `@`, a non-empty local part, a dotted domain, no spaces.
@@ -138,6 +140,7 @@ impl Request {
             zone,
             meet: String::new(),
             invited: false,
+            on_calendar: false,
         })
     }
 }
@@ -231,6 +234,44 @@ impl Booking {
         }
     }
 
+    /// The title and notes of the owner's own copy: who booked, how to reach them, what they wrote.
+    fn owner_entry(&self, cfg: &Config) -> (String, String) {
+        let mut d = format!("{} with {} <{}>", self.how(), self.name, self.email);
+        if !self.phone.is_empty() {
+            d += &format!("\nPhone: {}", self.phone);
+        }
+        if !self.note.is_empty() {
+            d += &format!("\n\n{}", self.note);
+        }
+        if !self.meet.is_empty() {
+            d += &format!("\n\nVideo: {}", self.meet);
+        }
+        (format!("{}: {}", cfg.event, self.name), d)
+    }
+
+    /// The owner's entry for a CalDAV calendar: the same words as their invite, addressed to nobody.
+    pub fn calendar_entry(&self, cfg: &Config, uid: &str, cancel: &str) -> String {
+        let (summary, mut description) = self.owner_entry(cfg);
+        description += &format!("\n\nTo cancel and free the slot: {cancel}");
+        ics::entry(
+            &Sender {
+                prodid: &prodid(cfg),
+                organizer_name: &cfg.business,
+            },
+            &ics::Event {
+                uid,
+                start: self.start,
+                minutes: cfg.minutes,
+                summary: &summary,
+                description: &description,
+                location: &self.location(),
+                organizer: "",
+                attendee: "",
+                for_owner: true,
+            },
+        )
+    }
+
     /// The calendar invitation. `for_owner` puts the visitor's name and details in it; the visitor's copy
     /// carries none of what they typed. `attendee` is the person this copy is mailed to.
     pub fn ics(
@@ -242,17 +283,7 @@ impl Booking {
         for_owner: bool,
     ) -> String {
         let (summary, description) = if for_owner {
-            let mut d = format!("{} with {} <{}>", self.how(), self.name, self.email);
-            if !self.phone.is_empty() {
-                d += &format!("\nPhone: {}", self.phone);
-            }
-            if !self.note.is_empty() {
-                d += &format!("\n\n{}", self.note);
-            }
-            if !self.meet.is_empty() {
-                d += &format!("\n\nVideo: {}", self.meet);
-            }
-            (format!("{}: {}", cfg.event, self.name), d)
+            self.owner_entry(cfg)
         } else {
             let summary = summary(cfg);
             let description = format!(
@@ -306,6 +337,8 @@ impl Booking {
             or_dash(&self.note),
             if self.invited {
                 "It is on your Google Calendar, and Google has sent them the invite. "
+            } else if self.on_calendar {
+                "It is on your calendar, and their invite has been emailed. "
             } else {
                 "The invite is attached. "
             },

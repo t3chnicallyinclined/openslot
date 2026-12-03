@@ -46,6 +46,49 @@ pub struct GoogleCfg {
     pub calendar: String,
 }
 
+pub struct CalDavCfg {
+    /// The calendar collection, ending in `/`.
+    pub url: String,
+    pub user: String,
+    pub password: String,
+}
+
+/// One calendar's address: `https://` (plain `http://` only for this machine), no login, query or
+/// fragment in it. Comes back ending in `/`.
+fn parse_caldav_url(v: &str) -> Result<String, String> {
+    let u = reqwest::Url::parse(v).map_err(|_| {
+        format!("{v:?} is not a web address, try https://mail.example.com/dav/cal/you/default/")
+    })?;
+    let Some(host) = u.host_str() else {
+        return Err("must start with https://".to_owned());
+    };
+    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    match u.scheme() {
+        "https" => {}
+        "http" if local => {}
+        _ => return Err("must start with https:// (the password is sent to it)".to_owned()),
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(
+            "put the login in CALDAV_USER and CALDAV_PASSWORD, not in the address".to_owned(),
+        );
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err("must be the plain address of one calendar, with no ? or # part".to_owned());
+    }
+    if u.path() == "/" {
+        return Err(
+            "must be the address of one calendar, not of the server, such as https://mail.example.com/dav/cal/you/default/"
+                .to_owned(),
+        );
+    }
+    let mut url = u.to_string();
+    if !url.ends_with('/') {
+        url.push('/');
+    }
+    Ok(url)
+}
+
 pub struct Config {
     pub business: String,
     pub host: Option<String>,
@@ -62,6 +105,7 @@ pub struct Config {
     pub meet_url: String,
     pub smtp: Option<Smtp>,
     pub google: Option<GoogleCfg>,
+    pub caldav: Option<CalDavCfg>,
     pub bind: SocketAddr,
     /// `#rrggbb`, lower case.
     pub accent: String,
@@ -418,6 +462,31 @@ impl Config {
             None
         };
 
+        let caldav_keys = ["CALDAV_URL", "CALDAV_USER", "CALDAV_PASSWORD"];
+        let caldav = if caldav_keys.iter().any(|k| get(l, k).is_some()) {
+            if google.is_some() {
+                return Err(
+                    "CALDAV_URL: Google Calendar is also set; use one calendar, not both"
+                        .to_owned(),
+                );
+            }
+            let need = |k: &str| {
+                get(l, k).ok_or_else(|| {
+                    format!(
+                        "{k}: is not set (a CalDAV calendar needs all three of {})",
+                        caldav_keys.join(", ")
+                    )
+                })
+            };
+            Some(CalDavCfg {
+                url: named("CALDAV_URL", parse_caldav_url(&need("CALDAV_URL")?))?,
+                user: need("CALDAV_USER")?,
+                password: need("CALDAV_PASSWORD")?,
+            })
+        } else {
+            None
+        };
+
         let bind = match get(l, "BIND") {
             None => SocketAddr::from(([0, 0, 0, 0], 8080)),
             Some(v) => v
@@ -486,6 +555,7 @@ impl Config {
             meet_url,
             smtp,
             google,
+            caldav,
             bind,
             accent,
             logo_url,
@@ -726,6 +796,56 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.google.unwrap().calendar, "primary");
+    }
+
+    #[test]
+    fn a_caldav_calendar_needs_all_three_and_a_safe_address() {
+        let on = [
+            ("CALDAV_URL", "https://mail.example.com/dav/cal/sam/default"),
+            ("CALDAV_USER", "sam"),
+            ("CALDAV_PASSWORD", "p"),
+        ];
+        let c = cfg(&on).unwrap().caldav.unwrap();
+        assert_eq!(c.url, "https://mail.example.com/dav/cal/sam/default/");
+        assert_eq!(c.user, "sam");
+        assert!(cfg(&[]).unwrap().caldav.is_none());
+        let e = err(&[("CALDAV_USER", "sam")]);
+        assert!(
+            e.starts_with("CALDAV_URL:") && e.contains("CALDAV_PASSWORD"),
+            "{e}"
+        );
+        assert!(err(&on[..2]).starts_with("CALDAV_PASSWORD:"));
+        // the password is never sent in the clear, except to this machine
+        for bad in [
+            "http://mail.example.com/dav/cal/sam/default/",
+            "ftp://mail.example.com/cal/",
+            "mail.example.com/cal/",
+            "https://sam:p@mail.example.com/cal/",
+            "https://mail.example.com/cal/?x=1",
+            "https://mail.example.com/",
+            "https://mail.example.com",
+        ] {
+            let e = err(&[("CALDAV_URL", bad), on[1], on[2]]);
+            assert!(e.starts_with("CALDAV_URL:"), "{bad} -> {e}");
+            assert!(!e.contains("sam:p"), "{e}");
+        }
+        let local = cfg(&[
+            ("CALDAV_URL", "http://127.0.0.1:5232/sam/cal/"),
+            on[1],
+            on[2],
+        ])
+        .unwrap();
+        assert_eq!(local.caldav.unwrap().url, "http://127.0.0.1:5232/sam/cal/");
+        // one calendar, not two
+        let both = [
+            on[0],
+            on[1],
+            on[2],
+            ("GOOGLE_CLIENT_ID", "a"),
+            ("GOOGLE_CLIENT_SECRET", "b"),
+            ("GOOGLE_REFRESH_TOKEN", "c"),
+        ];
+        assert!(err(&both).contains("not both"));
     }
 
     #[test]

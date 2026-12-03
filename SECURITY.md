@@ -16,10 +16,10 @@ In one JSON file (`BOOK_FILE`, `/data/bookings.json` in Docker), for each call:
 - the start time, the visitor's name and email address, and the secret cancel token;
 - the visitor's time zone name, a flag that says the reminder was sent, a flag that is set only for
   the few seconds a booking takes to finish, and whether the call is video or phone;
-- the Google Calendar event id and invite id, if Google or email invites are on;
+- the calendar event id and invite id, if a calendar or email invites are on;
 - the video link used for the call, if there is one.
 
-Only when no email and no Google is configured (so there is nowhere else to send them), the file
+Only when no email and no calendar is configured (so there is nowhere else to send them), the file
 also keeps the visitor's phone number and note, so the owner can read them there.
 
 A call is removed when it is cancelled. A finished call stays for seven days and is then removed:
@@ -44,6 +44,11 @@ or an error class only, because such text can repeat an email address).
   The visitor's email address is sent to Google as a guest of the event, and Google then sends
   them its own invite. The title, the time and the cancel link go with it. The visitor's name,
   phone number and note are not sent.
+- **Your own calendar** (the server in `CALDAV_URL`) is contacted only when CalDAV is on. The
+  event put there holds the visitor's name, email address, phone number, note and the cancel
+  link, as the owner's email does. The login is sent only to that address, over TLS, and
+  redirects are not followed, so it cannot be passed on to another host. A stored event name
+  that this program did not make is never used in a request.
 - **`LOGO_URL`** makes the visitor's browser load an image from another origin, which then sees
   the visitor's address and the page address. The content security policy allows exactly that one
   origin for images. Leave it empty to load nothing from other origins. The page loads no fonts,
@@ -51,7 +56,7 @@ or an error class only, because such text can repeat an email address).
 
 ## Secrets
 
-`SMTP_PASS`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REFRESH_TOKEN` are read from the environment and
+`SMTP_PASS`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` and `CALDAV_PASSWORD` are read from the environment and
 are never printed by the server or by `openslot check`. Keep your `.env` file out of version
 control. `openslot google-auth` reads the client id and secret from the environment (or, if you
 prefer, from `--client-id` and `--client-secret`, which are visible in the process list and shell
