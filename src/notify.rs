@@ -66,6 +66,7 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
                 b.invited = true;
                 if !b.phone_call {
                     b.meet = made.meet; // a fresh link, or none: never the standing one on a Google invite
+                    b.host_meet.clear();
                 }
                 let (id, link, phone) = (event.clone(), b.meet.clone(), b.phone_call);
                 app.store
@@ -398,6 +399,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_signed_passes_each_call_has_its_own_room_and_each_side_its_own_link() {
+        use crate::meet::tests::claims;
+        const KEY: &str = "an-example-signing-key";
+
+        /// Every video link in a message, with mail line wrapping and folded invite lines undone.
+        fn links(mail: &str) -> Vec<String> {
+            let text = mail
+                .replace("\r\n", "\n")
+                .replace("=\n", "")
+                .replace("=3D", "=")
+                .replace("\n ", "");
+            let mut found: Vec<String> = text
+                .split("https://meet.example.com/")
+                .skip(1)
+                .map(|rest| {
+                    let end = rest
+                        .find(|c: char| c.is_whitespace() || c == '\\')
+                        .unwrap_or(rest.len());
+                    format!("https://meet.example.com/{}", &rest[..end])
+                })
+                .collect();
+            found.sort();
+            found.dedup();
+            found
+        }
+
+        let dir = TempDir::new("passes");
+        let smtp = FakeSmtp::start(QUICK).await;
+        let app = app(
+            &dir,
+            &[
+                ("BUSINESS_NAME", "Acme"),
+                ("MEET_URL", "https://meet.example.com/{room}"),
+                ("MEET_JWT_SECRET", KEY),
+                ("MEET_JWT_ISSUER", "acme"),
+            ],
+            Some(smtp.port),
+            Limits::default(),
+        );
+        let router = router(app.clone());
+        let starts = open_starts(&router).await;
+        let mut rooms = Vec::new();
+        for (n, start) in starts.iter().take(2).enumerate() {
+            let (st, _, r) = send(
+                &router,
+                "POST",
+                "/api/book",
+                "203.0.113.5",
+                &[],
+                json!({"start": start, "name": "Zed Quux", "email": format!("zed{n}@example.com"),
+                       "mode": "video"}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{r}");
+            assert_eq!(r["how"], json!("Your invite has the video link."));
+            assert!(
+                !r.to_string().contains("jwt"),
+                "the page never shows a link"
+            );
+
+            let mail = smtp.messages();
+            let (owner, visitor) = (&mail[2 * n], &mail[2 * n + 1]);
+            assert!(owner.contains("To: owner@example.com"));
+            assert!(visitor.contains(&format!("To: zed{n}@example.com")));
+            // the visitor is sent one link, a plain participant's
+            let theirs = links(visitor);
+            assert_eq!(theirs.len(), 1, "{theirs:?}");
+            let guest = claims(&theirs[0], KEY);
+            assert_eq!(guest["context"]["user"], json!({"moderator": false}));
+            // the owner's invite carries the host's link to the same room, and no other
+            let ours = links(owner);
+            assert_eq!(ours.len(), 1, "{ours:?}");
+            assert_ne!(ours[0], theirs[0]);
+            let host = claims(&ours[0], KEY);
+            assert_eq!(
+                host["context"]["user"],
+                json!({"moderator": true, "name": "Acme"})
+            );
+            assert_eq!(host["room"], guest["room"]);
+            // in the invite, not in the words of the email: a reply to it goes to the visitor
+            assert!(
+                owner
+                    .replace("\r\n", "\n")
+                    .replace("=\n", "")
+                    .contains("Your host link is on the attached invite")
+            );
+            let words = owner.split("BEGIN:VCALENDAR").next().unwrap();
+            assert!(links(words).is_empty(), "{words}");
+            // the pass ends two hours after the call does
+            let ends = chrono::DateTime::parse_from_rfc3339(start)
+                .unwrap()
+                .timestamp()
+                + 30 * 60;
+            assert_eq!(guest["exp"], json!(ends + 7200));
+            rooms.push(guest["room"].as_str().unwrap().to_owned());
+            // the file keeps the visitor's link, for their reminder; never the host's
+            let saved = std::fs::read_to_string(dir.file()).unwrap();
+            assert!(saved.contains(&theirs[0]) && !saved.contains(&ours[0]));
+        }
+        assert_ne!(rooms[0], rooms[1]);
+    }
+
+    #[tokio::test]
     async fn with_a_caldav_calendar_the_call_goes_on_it_and_busy_times_are_hidden() {
         use crate::caldav::tests::{Fake, serve};
         use std::sync::Arc;
@@ -424,7 +528,7 @@ mod tests {
             &[
                 ("CALDAV_URL", &url),
                 ("CALDAV_USER", "sam"),
-                ("CALDAV_PASSWORD", "s3cret-pass"),
+                ("CALDAV_PASSWORD", "example-only"),
                 ("MEET_URL", "https://meet.example.com/room"),
             ],
             Some(smtp.port),
@@ -535,7 +639,7 @@ mod tests {
             &[
                 ("CALDAV_URL", &url),
                 ("CALDAV_USER", "sam"),
-                ("CALDAV_PASSWORD", "s3cret-pass"),
+                ("CALDAV_PASSWORD", "example-only"),
             ],
             Some(smtp.port),
             Limits::default(),

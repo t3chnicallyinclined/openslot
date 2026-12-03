@@ -13,6 +13,7 @@ mod http;
 mod ics;
 mod limiter;
 mod mail;
+mod meet;
 mod notify;
 mod schedule;
 mod store;
@@ -214,6 +215,16 @@ fn check() -> ExitCode {
         }
     );
     println!("Ways to meet:  {}", cfg.modes.names().join(", "));
+    println!(
+        "Video link:    {}",
+        match (&cfg.meet, cfg.google.is_some()) {
+            (_, true) => "a Google Meet link for each call",
+            (m, _) if m.url.is_empty() => "none (the visitor is told one will be sent)",
+            (m, _) if m.jwt.is_some() => "a room for each call, with a signed pass for each side",
+            (m, _) if m.per_call() => "a room for each call",
+            _ => "one standing link",
+        }
+    );
     println!("Page address:  {}", cfg.public_url);
     println!("Listens on:    {}", cfg.bind);
     println!(

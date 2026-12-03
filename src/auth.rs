@@ -18,8 +18,8 @@ const USAGE: &str = "Usage: openslot google-auth --client-id <id> --client-secre
     Use an OAuth client of type \"Desktop app\" from the Google Cloud console, with the Google\n\
     Calendar API turned on. Run this on a computer that has a web browser.";
 
-/// Base64 with the URL-safe alphabet and no padding, as PKCE wants.
-fn b64url(data: &[u8]) -> String {
+/// Base64 with the URL-safe alphabet and no padding, as PKCE and signed passes want.
+pub(crate) fn b64url(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {

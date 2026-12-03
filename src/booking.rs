@@ -38,9 +38,12 @@ pub struct Booking {
     pub note: String,
     /// The visitor's zone, or the host's if theirs was missing or not a real zone.
     pub zone: Tz,
-    /// The video link for a video call: a fresh one from Google Calendar, else `MEET_URL`; empty for a
-    /// phone call or when there is none.
+    /// The visitor's video link for a video call: a fresh one from Google Calendar, else from `MEET_URL`;
+    /// empty for a phone call or when there is none.
     pub meet: String,
+    /// The host's own link to the same room, when it differs from the visitor's (signed passes); else
+    /// empty. It goes only to the owner: their email and their calendar entry.
+    pub host_meet: String,
     /// Google Calendar holds the event and has sent the visitor its own invite.
     pub invited: bool,
     /// The call is on the owner's own (CalDAV) calendar, so their email needs no invite attached.
@@ -139,6 +142,7 @@ impl Request {
             note,
             zone,
             meet: String::new(),
+            host_meet: String::new(),
             invited: false,
             on_calendar: false,
         })
@@ -224,13 +228,28 @@ impl Booking {
         )
     }
 
-    fn location(&self) -> String {
+    /// The link the owner joins with: their own when there is one, else the same as the visitor's.
+    fn owner_meet(&self) -> &str {
+        if self.host_meet.is_empty() {
+            &self.meet
+        } else {
+            &self.host_meet
+        }
+    }
+
+    /// Where the call happens, as written on this side's copy of the invite.
+    fn location(&self, for_owner: bool) -> String {
+        let meet = if for_owner {
+            self.owner_meet()
+        } else {
+            &self.meet
+        };
         if self.phone_call {
             "Phone call".to_owned()
-        } else if self.meet.is_empty() {
+        } else if meet.is_empty() {
             "Video call".to_owned()
         } else {
-            self.meet.clone()
+            meet.to_owned()
         }
     }
 
@@ -243,8 +262,8 @@ impl Booking {
         if !self.note.is_empty() {
             d += &format!("\n\n{}", self.note);
         }
-        if !self.meet.is_empty() {
-            d += &format!("\n\nVideo: {}", self.meet);
+        if !self.owner_meet().is_empty() {
+            d += &format!("\n\nVideo: {}", self.owner_meet());
         }
         (format!("{}: {}", cfg.event, self.name), d)
     }
@@ -264,7 +283,7 @@ impl Booking {
                 minutes: cfg.minutes,
                 summary: &summary,
                 description: &description,
-                location: &self.location(),
+                location: &self.location(true),
                 organizer: "",
                 attendee: "",
                 for_owner: true,
@@ -303,7 +322,7 @@ impl Booking {
                 minutes: cfg.minutes,
                 summary: &summary,
                 description: &description,
-                location: &self.location(),
+                location: &self.location(for_owner),
                 organizer,
                 attendee,
                 for_owner,
@@ -350,8 +369,16 @@ impl Booking {
                     .to_owned()
             } else if self.meet.is_empty() {
                 " Send them the video link before the call.".to_owned()
-            } else {
+            } else if self.host_meet.is_empty() {
                 format!(" Their invite already has the video link: {}", self.meet)
+            } else if self.on_calendar {
+                // The host's link is kept out of these words: a reply to this email goes to the
+                // visitor, and replies quote what they answer.
+                " Their invite already has their video link. Your host link is on your calendar entry."
+                    .to_owned()
+            } else {
+                " Their invite already has their video link. Your host link is on the attached invite."
+                    .to_owned()
             },
             cancel,
         )

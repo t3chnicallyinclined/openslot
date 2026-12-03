@@ -98,9 +98,21 @@ Slots start on the grid of `SLOT_MINUTES` from the start of each block of hours.
 
 ## Add video links
 
-There are two ways. With neither, the visitor is told you will send a link before the call.
+There are three ways. With none of them, the visitor is told you will send a link before the call.
 
 **A standing link.** Set `MEET_URL=https://your-room.example.com/abc`. It goes into every video-call invite and email. It must start with `https://`.
+
+**A room for every call.** Put `{room}` in the address: `MEET_URL=https://meet.example.com/{room}`. Each video call then gets a room of its own, with a random name nobody can guess, so one visitor cannot walk into another's call. This works with any video service that makes a room from the name in the address, such as Jitsi Meet.
+
+If you run your own Jitsi Meet with token sign-in, add the secret and the app id you gave it:
+
+```
+MEET_URL=https://meet.example.com/{room}
+MEET_JWT_SECRET=the-secret-your-video-server-checks
+MEET_JWT_ISSUER=your-app-id
+```
+
+Each link then carries a signed pass (a JWT) for that one room. The visitor's pass makes them a plain participant. Yours, on your own invite or calendar entry, makes you the moderator and carries your `HOST_NAME` or business name. Both passes stop opening the room two hours after the call was due to end, and neither opens any other room. If the room name has more around it, as in `/acme-{room}`, the pass names the whole of it. `MEET_JWT_AUDIENCE` (default `jitsi`) and `MEET_JWT_SUBJECT` (default `*`) are there if your server expects other values. The moderator mark is the `context.user.moderator` claim; whether your server acts on it depends on how it is set up.
 
 **Google Meet, with Google Calendar.** Each booking becomes an event on your Google Calendar, with its own fresh Meet link, and Google sends the visitor the invite. As a bonus, times you are already busy on that calendar are hidden from the page.
 
@@ -203,7 +215,10 @@ Every setting is an environment variable. A bad value stops the program at start
 | `BUFFER_MINUTES` | `0` | Free time kept after each booked call. |
 | `MAX_PER_DAY` | `0` | Most calls in a day. `0` is no limit. |
 | `BOOK_FILE` | `/data/bookings.json` | Where bookings are kept. |
-| `MEET_URL` | none | One standing video link for every video call. |
+| `MEET_URL` | none | One standing video link for every video call, or, with `{room}` in it, a pattern that gives each call its own room. |
+| `MEET_JWT_SECRET` | none | Signs a pass for each call's room into the links (HS256, the form Jitsi Meet checks). Needs `{room}` in `MEET_URL` and `MEET_JWT_ISSUER`. |
+| `MEET_JWT_ISSUER` | none | The app id your video server expects (`iss`). |
+| `MEET_JWT_AUDIENCE`, `MEET_JWT_SUBJECT` | `jitsi`, `*` | The `aud` and `sub` claims of a pass. |
 | `SMTP_HOST` | none | Turns email on. Then `MAIL_FROM` and `MAIL_TO` are required. |
 | `SMTP_PORT` | `587` | 465 is TLS at once, 587 is STARTTLS. With `SMTP_USER` set, every other port also requires STARTTLS. Without a login, other ports use TLS when the server offers it (fine for a local relay). |
 | `SMTP_USER`, `SMTP_PASS` | none | Login. Both or neither. |

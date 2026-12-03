@@ -326,8 +326,13 @@ enum Refused {
 /// Holds the slot, then tells everyone (see `notify::confirm`).
 async fn book(app: Shared, mut b: Booking) -> Response {
     let cfg = &app.cfg;
-    if !b.phone_call && !cfg.meet_url.is_empty() {
-        b.meet = cfg.meet_url.clone();
+    if !b.phone_call {
+        let ends = b.start + chrono::Duration::minutes(cfg.minutes);
+        let Ok(links) = cfg.meet.links(ends, cfg.host_label()) else {
+            tracing::error!(outcome = "no_random", "book");
+            return unavailable();
+        };
+        (b.meet, b.host_meet) = (links.visitor, links.host);
     }
     let gone = || {
         reply(

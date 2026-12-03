@@ -307,6 +307,30 @@ pub mod tests {
         }
     }
 
+    /// The login in a Basic `Authorization` header, as `user:password`; empty if there is none.
+    fn basic_login(headers: &HeaderMap) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let value = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Basic "))
+            .unwrap_or_default();
+        let (mut acc, mut bits, mut out) = (0u32, 0, Vec::new());
+        for c in value.bytes().filter(|c| *c != b'=') {
+            let Some(v) = T.iter().position(|t| *t == c) else {
+                return String::new();
+            };
+            acc = (acc << 6) | v as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1 << bits) - 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     /// Starts the fake and returns the address of its calendar.
     pub async fn serve(fake: Arc<Fake>) -> String {
         let handler = |State(f): State<Arc<Fake>>,
@@ -314,11 +338,7 @@ pub mod tests {
                        uri: Uri,
                        headers: HeaderMap,
                        body: Bytes| async move {
-            // "sam:s3cret-pass"
-            if headers.get("authorization").and_then(|v| v.to_str().ok())
-                != Some("Basic c2FtOnMzY3JldC1wYXNz")
-                || f.locked
-            {
+            if basic_login(&headers) != "sam:example-only" || f.locked {
                 return (
                     StatusCode::UNAUTHORIZED,
                     "wrong password for sam".to_owned(),
@@ -368,7 +388,7 @@ pub mod tests {
         CalDav::from_config(&CalDavCfg {
             url,
             user: "sam".into(),
-            password: "s3cret-pass".into(),
+            password: "example-only".into(),
         })
         .unwrap()
     }
@@ -420,7 +440,10 @@ pub mod tests {
             c.busy_fresh(from, to).await.unwrap_err(),
         ] {
             assert!(err.ends_with("http 401"), "{err}");
-            assert!(!err.contains("s3cret") && !err.contains("sam"), "{err}");
+            assert!(
+                !err.contains("example-only") && !err.contains("sam"),
+                "{err}"
+            );
         }
         // and the slot list carries on with nothing busy
         assert!(c.busy_cached(from, to).await.is_empty());

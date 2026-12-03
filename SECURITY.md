@@ -17,7 +17,9 @@ In one JSON file (`BOOK_FILE`, `/data/bookings.json` in Docker), for each call:
 - the visitor's time zone name, a flag that says the reminder was sent, a flag that is set only for
   the few seconds a booking takes to finish, and whether the call is video or phone;
 - the calendar event id and invite id, if a calendar or email invites are on;
-- the video link used for the call, if there is one.
+- the visitor's video link for the call, if there is one. With signed passes (`MEET_JWT_SECRET`) that
+  link holds the visitor's pass for the one room, which stops opening the room two hours after the call; the host's link
+  is never written to the file.
 
 Only when no email and no calendar is configured (so there is nowhere else to send them), the file
 also keeps the visitor's phone number and note, so the owner can read them there.
@@ -56,7 +58,7 @@ or an error class only, because such text can repeat an email address).
 
 ## Secrets
 
-`SMTP_PASS`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` and `CALDAV_PASSWORD` are read from the environment and
+`SMTP_PASS`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `CALDAV_PASSWORD` and `MEET_JWT_SECRET` are read from the environment and
 are never printed by the server or by `openslot check`. Keep your `.env` file out of version
 control. `openslot google-auth` reads the client id and secret from the environment (or, if you
 prefer, from `--client-id` and `--client-secret`, which are visible in the process list and shell

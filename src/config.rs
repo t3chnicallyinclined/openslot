@@ -10,6 +10,7 @@ use chrono::Duration;
 use chrono_tz::Tz;
 use lettre::message::Mailbox;
 
+use crate::meet::{self, Meet};
 use crate::schedule::{self, Schedule};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,7 +103,8 @@ pub struct Config {
     pub modes: Modes,
     pub schedule: Schedule,
     pub book_file: PathBuf,
-    pub meet_url: String,
+    /// `MEET_URL` and, for signed passes, the `MEET_JWT_*` settings.
+    pub meet: Meet,
     pub smtp: Option<Smtp>,
     pub google: Option<GoogleCfg>,
     pub caldav: Option<CalDavCfg>,
@@ -393,6 +395,39 @@ impl Config {
         {
             return Err("MEET_URL: must be one web address starting with https://".to_owned());
         }
+        // `{room}` once, after the server's name, and no other braces
+        let room_at = meet_url.find(meet::ROOM);
+        let in_path = room_at.is_none_or(|at| meet_url["https://".len()..at].contains('/'));
+        if meet_url.replacen(meet::ROOM, "", 1).contains(['{', '}']) || !in_path {
+            return Err(
+                "MEET_URL: {room} goes once, after the server's name, as in https://meet.example.com/{room}"
+                    .to_owned(),
+            );
+        }
+        let meet_jwt = match get(l, "MEET_JWT_SECRET") {
+            None => None,
+            Some(_) if room_at.is_none() => {
+                return Err(
+                    "MEET_JWT_SECRET: needs {room} in MEET_URL, because each pass opens one room"
+                        .to_owned(),
+                );
+            }
+            Some(secret) if secret.len() < 16 => {
+                return Err("MEET_JWT_SECRET: too short, use at least 16 characters".to_owned());
+            }
+            Some(secret) => Some(meet::Jwt {
+                secret,
+                issuer: get(l, "MEET_JWT_ISSUER").ok_or(
+                    "MEET_JWT_ISSUER: required with MEET_JWT_SECRET (the app id your video server expects)",
+                )?,
+                audience: get(l, "MEET_JWT_AUDIENCE").unwrap_or_else(|| "jitsi".to_owned()),
+                subject: get(l, "MEET_JWT_SUBJECT").unwrap_or_else(|| "*".to_owned()),
+            }),
+        };
+        let meet = Meet {
+            url: meet_url,
+            jwt: meet_jwt,
+        };
 
         let smtp = if get(l, "SMTP_HOST").is_some() {
             let host = get(l, "SMTP_HOST").unwrap_or_default();
@@ -552,7 +587,7 @@ impl Config {
             modes,
             schedule,
             book_file,
-            meet_url,
+            meet,
             smtp,
             google,
             caldav,
@@ -614,6 +649,30 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("expected an error for {pairs:?}"),
         }
+    }
+
+    #[test]
+    fn a_video_link_is_one_address_or_a_pattern_with_optional_passes() {
+        assert_eq!(cfg(&[]).unwrap().meet, Meet::default());
+        let standing = cfg(&[("MEET_URL", "https://meet.example.com/abc")]).unwrap();
+        assert!(!standing.meet.per_call() && standing.meet.jwt.is_none());
+        let pattern = cfg(&[("MEET_URL", "https://meet.example.com/acme-{room}")]).unwrap();
+        assert!(pattern.meet.per_call() && pattern.meet.jwt.is_none());
+        let signed = cfg(&[
+            ("MEET_URL", "https://meet.example.com/{room}"),
+            ("MEET_JWT_SECRET", "an-example-signing-key"),
+            ("MEET_JWT_ISSUER", "acme"),
+        ])
+        .unwrap();
+        let jwt = signed.meet.jwt.unwrap();
+        assert_eq!(
+            (
+                jwt.issuer.as_str(),
+                jwt.audience.as_str(),
+                jwt.subject.as_str()
+            ),
+            ("acme", "jitsi", "*")
+        );
     }
 
     #[test]
@@ -697,6 +756,41 @@ mod tests {
                 "LOGO_URL",
             ),
             (vec![("MEET_URL", "http://meet.example")], "MEET_URL"),
+            (
+                vec![("MEET_URL", "https://{room}.example.com/")],
+                "MEET_URL",
+            ),
+            (
+                vec![("MEET_URL", "https://meet.example.com/{room}/{room}")],
+                "MEET_URL",
+            ),
+            (
+                vec![("MEET_URL", "https://meet.example.com/{name}")],
+                "MEET_URL",
+            ),
+            (
+                vec![
+                    ("MEET_URL", "https://meet.example.com/abc"),
+                    ("MEET_JWT_SECRET", "an-example-signing-key"),
+                    ("MEET_JWT_ISSUER", "acme"),
+                ],
+                "MEET_JWT_SECRET",
+            ),
+            (
+                vec![
+                    ("MEET_URL", "https://meet.example.com/{room}"),
+                    ("MEET_JWT_SECRET", "short"),
+                    ("MEET_JWT_ISSUER", "acme"),
+                ],
+                "MEET_JWT_SECRET",
+            ),
+            (
+                vec![
+                    ("MEET_URL", "https://meet.example.com/{room}"),
+                    ("MEET_JWT_SECRET", "an-example-signing-key"),
+                ],
+                "MEET_JWT_ISSUER",
+            ),
             (vec![("BIND", "everywhere")], "BIND"),
             (
                 vec![("TRUSTED_PROXY_HEADER", "not a header")],
