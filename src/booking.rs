@@ -30,6 +30,9 @@ pub struct Request {
     /// so a wrong kind of value is left out instead of refusing the booking.
     #[serde(rename = "ref")]
     pub reference: serde_json::Value,
+    /// The key of the host the page was opened for (`?host=`). Read like `ref`: a wrong kind of value, or
+    /// a key the hosts file does not have, is left out and the booking goes ahead without a host.
+    pub host: serde_json::Value,
 }
 
 /// A reference as the page may pass it on: 1 to 200 of letters, digits and `. _ : ~ -`.
@@ -61,6 +64,8 @@ pub struct Booking {
     pub on_calendar: bool,
     /// The visitor's `?ref=`, when it was valid. Never shown to the visitor or put in anything sent to them.
     pub reference: Option<String>,
+    /// The key of a host in the hosts file, when the visitor booked from that host's link.
+    pub host: Option<String>,
 }
 
 /// Plausible, not RFC-complete: one `@`, a non-empty local part, a dotted domain, no spaces.
@@ -164,13 +169,20 @@ impl Request {
                 .as_str()
                 .filter(|r| valid_reference(r))
                 .map(str::to_owned),
+            // only a host the hosts file really has: a key made up by the visitor means nothing
+            host: self
+                .host
+                .as_str()
+                .and_then(|k| cfg.hosts.get(k))
+                .map(|h| h.key.clone()),
         })
     }
 }
 
-/// The fixed title used on invites and on the Google Calendar event.
-pub fn summary(cfg: &Config) -> String {
-    format!("{} with {}", cfg.event, cfg.host_label())
+/// The fixed title used on invites and on the Google Calendar event: "30-minute call with Alex Example"
+/// when the booking came from that host's link, else with the host named in the settings.
+pub fn summary(cfg: &Config, host: Option<&str>) -> String {
+    format!("{} with {}", cfg.event, cfg.speaker(host))
 }
 
 fn prodid(cfg: &Config) -> String {
@@ -193,8 +205,14 @@ pub enum Told {
 }
 
 /// One or two lines of fixed text: how the call will happen.
-pub fn how_line(cfg: &Config, phone_call: bool, meet: &str, told: Told) -> String {
-    let host = cfg.host_label();
+pub fn how_line(
+    cfg: &Config,
+    host: Option<&str>,
+    phone_call: bool,
+    meet: &str,
+    told: Told,
+) -> String {
+    let host = cfg.speaker(host);
     if phone_call {
         return format!("{host} will call you at the number you gave.");
     }
@@ -228,7 +246,7 @@ impl Booking {
     }
 
     fn how_line(&self, cfg: &Config, told: Told) -> String {
-        how_line(cfg, self.phone_call, &self.meet, told)
+        how_line(cfg, self.host.as_deref(), self.phone_call, &self.meet, told)
     }
 
     /// What the page says right after booking. `email`: this server sends email.
@@ -242,7 +260,7 @@ impl Booking {
         format!(
             "Your {} with {}.\n{}\n\nNeed to cancel or pick a different time? Use this link:\n{cancel}",
             cfg.event,
-            cfg.host_label(),
+            cfg.speaker(self.host.as_deref()),
             self.how_line(cfg, Told::GoogleEvent)
         )
     }
@@ -323,7 +341,7 @@ impl Booking {
         let (summary, description) = if for_owner {
             self.owner_entry(cfg)
         } else {
-            let summary = summary(cfg);
+            let summary = summary(cfg, self.host.as_deref());
             let description = format!(
                 "{summary}\n{}\nTo change the time, use the link in the confirmation email.",
                 self.how_line(cfg, Told::Email)
@@ -407,7 +425,7 @@ impl Booking {
         format!(
             "Your {} with {}: {}",
             cfg.event,
-            cfg.host_label(),
+            cfg.speaker(self.host.as_deref()),
             when_short(self.start, self.zone)
         )
     }
@@ -422,7 +440,7 @@ impl Booking {
             "Hi,\n\nYour {} with {} is booked for {}.\n\n{}\n\n\
              Need to cancel or pick a different time? Use this link:\n{}\n\n-- \n{}\n{}\n",
             cfg.event,
-            cfg.host_label(),
+            cfg.speaker(self.host.as_deref()),
             when(self.start, self.zone),
             how,
             cancel,
@@ -437,7 +455,7 @@ pub fn reminder_subject(cfg: &Config, b: &Booked) -> String {
     format!(
         "Reminder: your {} with {}, {}",
         cfg.event,
-        cfg.host_label(),
+        cfg.speaker(b.host.as_deref()),
         when_short(b.at(), b.tz(cfg.tz))
     )
 }
@@ -447,9 +465,15 @@ pub fn reminder_body(cfg: &Config, b: &Booked, cancel: &str) -> String {
         "Hi,\n\nA reminder that your {} with {} is on {}.\n\n{}\n\n\
          Need to cancel or pick a different time? Use this link:\n{cancel}\n\n-- \n{}\n{}\n",
         cfg.event,
-        cfg.host_label(),
+        cfg.speaker(b.host.as_deref()),
         when(b.at(), b.tz(cfg.tz)),
-        how_line(cfg, b.phone_call, &b.meet, Told::Reminder),
+        how_line(
+            cfg,
+            b.host.as_deref(),
+            b.phone_call,
+            &b.meet,
+            Told::Reminder
+        ),
         cfg.business,
         cfg.public_url,
     )
@@ -459,7 +483,7 @@ pub fn cancel_visitor_subject(cfg: &Config, b: &Booked) -> String {
     format!(
         "Cancelled: your {} with {}, {}",
         cfg.event,
-        cfg.host_label(),
+        cfg.speaker(b.host.as_deref()),
         when_short(b.at(), b.tz(cfg.tz))
     )
 }
@@ -468,7 +492,7 @@ pub fn cancel_visitor_body(cfg: &Config, b: &Booked) -> String {
     format!(
         "Hi,\n\nYour {} with {} on {} is cancelled.\n\nWant another time? Pick one at {}\n\n-- \n{}\n",
         cfg.event,
-        cfg.host_label(),
+        cfg.speaker(b.host.as_deref()),
         when(b.at(), b.tz(cfg.tz)),
         cfg.public_url,
         cfg.business,
@@ -498,7 +522,7 @@ pub fn withdrawal(cfg: &Config, b: &Booked, organizer: &str, attendee: &str) -> 
         &b.uid,
         b.start,
         cfg.minutes,
-        &summary(cfg),
+        &summary(cfg, b.host.as_deref()),
         organizer,
         attendee,
     )
@@ -530,7 +554,7 @@ pub fn unfinished_body(cfg: &Config, b: &Booked, cancel: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{booked, config as cfg};
+    use crate::testutil::{TempDir, booked, config as cfg, sample_hosts};
     use serde_json::json;
 
     fn base() -> Request {
@@ -837,6 +861,86 @@ mod tests {
             !later.contains("Zed")
                 && !later.contains("NOTE-MARKER")
                 && !later.contains(typed_phone)
+        );
+    }
+
+    #[test]
+    fn only_a_host_the_file_has_is_kept_and_the_visitor_reads_that_name() {
+        let dir = TempDir::new("booking-host");
+        let s = sample_hosts(&dir);
+        let c = cfg(&[
+            ("HOST_NAME", "Sam"),
+            ("HOSTS_FILE", s.hosts.as_str()),
+            ("PHOTOS_DIR", s.photos.as_str()),
+        ]);
+        let with = |host: serde_json::Value| Request { host, ..base() }.validate(&c).unwrap();
+        assert_eq!(with(json!("alex")).host.as_deref(), Some("alex"));
+        // anything else is left out, and the booking is made all the same
+        for ignored in [
+            json!("nobody"),
+            json!("Alex"),
+            json!(" alex"),
+            json!(5),
+            json!(null),
+            json!(["alex"]),
+            json!({"key": "alex"}),
+            json!(""),
+        ] {
+            assert_eq!(with(ignored.clone()).host, None, "{ignored}");
+        }
+        // the words the visitor reads name the host; without one they name HOST_NAME as before
+        let b = with(json!("alex"));
+        assert_eq!(
+            summary(&c, b.host.as_deref()),
+            "30-minute call with Alex Example"
+        );
+        assert_eq!(summary(&c, None), "30-minute call with Sam");
+        assert!(
+            b.visitor_subject(&c)
+                .starts_with("Your 30-minute call with Alex Example: ")
+        );
+        assert!(
+            b.visitor_body(&c, CANCEL)
+                .contains("Your 30-minute call with Alex Example is booked")
+        );
+        assert!(
+            b.event_description(&c, CANCEL)
+                .starts_with("Your 30-minute call with Alex Example.\n")
+        );
+        assert!(
+            b.ics(&c, "u@x.example", "o@x.example", "a@b.co", false)
+                .contains("SUMMARY:30-minute call with Alex Example\r\n")
+        );
+        // the owner's own mail is about the visitor, and does not change
+        assert_eq!(b.owner_subject(&c), with(json!(null)).owner_subject(&c));
+        assert_eq!(
+            b.owner_body(&c, CANCEL),
+            with(json!(null)).owner_body(&c, CANCEL)
+        );
+        // later mail follows the key that was stored; a host the file has since lost falls back
+        let stored = Booked {
+            host: Some("alex".into()),
+            ..booked()
+        };
+        for text in [
+            reminder_subject(&c, &stored),
+            reminder_body(&c, &stored, CANCEL),
+            cancel_visitor_subject(&c, &stored),
+            cancel_visitor_body(&c, &stored),
+        ] {
+            assert!(
+                text.contains("Alex Example") && !text.contains("Sam"),
+                "{text}"
+            );
+        }
+        let lost = Booked {
+            host: Some("gone".into()),
+            ..booked()
+        };
+        assert!(reminder_subject(&c, &lost).contains("with Sam,"));
+        assert!(
+            withdrawal(&c, &stored, "o@x.example", "a@b.co")
+                .contains("SUMMARY:Cancelled: 30-minute call with Alex Example")
         );
     }
 

@@ -52,11 +52,31 @@ body {
 .facts { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 10px; color: var(--muted); font-size: .95rem; }
 .facts li { display: flex; gap: 10px; align-items: center; }
 .ico { flex: none; }
+
+/* A person's own link (?host=): their picture, name, title and a line from them above the facts. */
+.who { display: flex; align-items: center; gap: 14px; }
+.who-text { min-width: 0; }
+.has-host .biz { margin-bottom: 2px; }
+.has-host h1 { font-size: 1.35rem; overflow-wrap: anywhere; }
+.role { margin: 4px 0 0; color: var(--muted); font-size: .95rem; overflow-wrap: anywhere; }
+.intro { margin: 16px 0 0; overflow-wrap: anywhere; }
+.avatar {
+  flex: none; width: 72px; height: 72px; border-radius: 50%; object-fit: cover; background: var(--soft);
+  border: 2px solid var(--card); box-shadow: 0 0 0 1px var(--line);
+}
+.avatar.initials {
+  display: grid; place-items: center; font-weight: 700; font-size: 1.5rem; color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--card));
+}
 .body { padding: 28px 24px; min-width: 0; }
 @media (min-width: 820px) {
   .card { display: grid; grid-template-columns: 280px minmax(0, 1fr); }
   .about { border-bottom: 0; border-right: 1px solid var(--line); padding: 32px 28px; }
   .body { padding: 32px 28px; }
+  .who { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .avatar { width: 96px; height: 96px; }
+  .avatar.initials { font-size: 1.9rem; }
+  .has-host h1 { font-size: 1.5rem; }
 }
 .credit { text-align: center; margin: 16px 0 0; font-size: .8rem; }
 .credit a { color: var(--muted); text-decoration: none; }
@@ -152,8 +172,20 @@ fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
 @media (max-width: 420px) {
   .body { padding: 20px 16px; }
   .about { padding: 20px 16px; }
-  .shell { padding-top: 16px; }
+  .shell { padding: 16px 12px 32px; }
   .grid { gap: 3px; }
+}
+/* Phones: every thing you tap is at least 44px tall, and nothing is wider than the screen. */
+body { overflow-wrap: break-word; }
+@media (max-width: 620px) {
+  .day { aspect-ratio: auto; min-height: 44px; border-radius: 12px; }
+  .icon { width: 44px; height: 44px; }
+  .time-list { max-height: none; overflow: visible; padding: 0; }
+  .link { display: inline-block; padding: 12px 0; }
+  .choice { flex: 1 1 140px; }
+  .choice span { text-align: center; }
+  .actions .btn { flex: 1 1 100%; text-align: center; }
+  .summary b { overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .btn, .time, .day { transition: background-color .12s, filter .12s; }

@@ -45,6 +45,32 @@ pub fn booked() -> Booked {
     }
 }
 
+/// Two people a link can name, as the hosts file holds them. Only the first has a photo and an address.
+pub const SAMPLE_HOSTS: &str = r#"[
+  {"key": "alex", "name": "Alex Example", "title": "Growth lead",
+   "intro": "Happy to talk it through.", "photo": "alex.jpg", "email": "alex@example.com"},
+  {"key": "sam", "name": "Sam Sample"}
+]"#;
+
+/// Where `sample_hosts` put things, as the values of `HOSTS_FILE` and `PHOTOS_DIR`.
+pub struct Sample {
+    pub hosts: String,
+    pub photos: String,
+}
+
+/// Writes `SAMPLE_HOSTS` and a folder with `alex.jpg` in it, inside `dir`.
+pub fn sample_hosts(dir: &TempDir) -> Sample {
+    let photos = dir.path().join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::write(photos.join("alex.jpg"), b"alex-photo-bytes").unwrap();
+    let hosts = dir.path().join("hosts.json");
+    std::fs::write(&hosts, SAMPLE_HOSTS).unwrap();
+    Sample {
+        hosts: hosts.to_str().unwrap().to_owned(),
+        photos: photos.to_str().unwrap().to_owned(),
+    }
+}
+
 /// A folder of its own for one test, removed when the test ends.
 pub struct TempDir(PathBuf);
 

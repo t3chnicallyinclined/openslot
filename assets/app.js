@@ -13,6 +13,7 @@
     day: '',           // YYYY-MM-DD in the shown zone
     picked: '',        // chosen slot start
     ref: '',           // the address's ?ref=, when it is plausible; passed on with the booking, never shown
+    host: null,        // the card of the address's ?host=, when the server knows that host
   };
 
   // ---- small helpers -------------------------------------------------------------------------
@@ -98,20 +99,47 @@
   const zoneName = (z) => z.replace(/_/g, ' ');
 
   // ---- shared pieces -------------------------------------------------------------------------
+  // The host's picture, round: their photo, or their initials when they have none.
+  function avatar(host) {
+    if (host.photo_url) {
+      // the file is always served from this site, whatever address the server calls itself
+      let src = '';
+      try { src = new URL(host.photo_url, location.origin).pathname; } catch { /* no picture */ }
+      if (src.startsWith('/photos/')) return h('img', { class: 'avatar', src, alt: '', width: '96', height: '96' });
+    }
+    const initials = host.name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => Array.from(w)[0].toUpperCase()).join('');
+    return h('div', { class: 'avatar initials', 'aria-hidden': 'true' }, initials);
+  }
+
   // The left panel: who the call is with and what it is.
   function about() {
     const c = state.cfg;
+    const host = state.host;
     const modes = c.modes.length > 1 ? 'Video or phone call' : (c.modes[0] === 'video' ? 'Video call' : 'Phone call');
     const row = (name, text) => h('li', {}, icon(name), h('span', {}, text));
+    const facts = h('ul', { class: 'facts' },
+      row('clock', `${c.minutes} minutes`),
+      !host && c.host && c.host !== c.business ? row('user', `With ${c.host}`) : null,
+      row(c.modes[0] === 'phone' ? 'phone' : 'video', modes),
+      state.picked ? null : row('globe', zoneName(state.zone)));
+    const logo = c.logo ? h('img', { class: 'logo', src: c.logo, alt: '' }) : null;
+    if (host) {
+      return h('aside', { class: 'about has-host' },
+        logo,
+        h('div', { class: 'who' },
+          avatar(host),
+          h('div', { class: 'who-text' },
+            h('p', { class: 'biz' }, c.business),
+            h('h1', {}, `Book a call with ${host.name}`),
+            host.title ? h('p', { class: 'role' }, host.title) : null)),
+        host.intro ? h('p', { class: 'intro' }, host.intro) : null,
+        facts);
+    }
     return h('aside', { class: 'about' },
-      c.logo ? h('img', { class: 'logo', src: c.logo, alt: '' }) : null,
+      logo,
       h('p', { class: 'biz' }, c.business),
       h('h1', {}, c.event),
-      h('ul', { class: 'facts' },
-        row('clock', `${c.minutes} minutes`),
-        c.host && c.host !== c.business ? row('user', `With ${c.host}`) : null,
-        row(c.modes[0] === 'phone' ? 'phone' : 'video', modes),
-        state.picked ? null : row('globe', zoneName(state.zone))));
+      facts);
   }
 
   function card(_sub, ...body) {
@@ -200,7 +228,7 @@
     const tz = h('p', { class: 'tzline' },
       `Times shown in ${zoneName(state.zone)}. `,
       other && other !== state.zone ? h('button', { type: 'button', class: 'link', onclick: () => { state.zone = other; state.day = ''; state.month = ''; pickerView(); } },
-        other === state.hostZone ? `Show ${state.cfg.host}'s time (${zoneName(state.hostZone)})` : 'Show my time zone') : null);
+        other === state.hostZone ? `Show ${state.host ? state.host.name : state.cfg.host}'s time (${zoneName(state.hostZone)})` : 'Show my time zone') : null);
 
     show(card(null,
       setupNotice(),
@@ -243,6 +271,7 @@
         website: fd.get('website') || '',
       };
       if (state.ref) body.ref = state.ref;
+      if (state.host) body.host = state.host.key;
       const { status, data } = await post('/api/book', body);
       if (status === 200 && data.ok) { doneView(data); return; }
       submit.disabled = false; submit.textContent = 'Confirm booking';
@@ -359,6 +388,16 @@
     // 1 to 200 of letters, digits and . _ : ~ - ; anything else is ignored (the server checks again)
     const ref = new URLSearchParams(location.search).get('ref');
     if (ref && /^[A-Za-z0-9._:~-]{1,200}$/.test(ref)) state.ref = ref;
+
+    // a person's own link: their card, if the server has them; otherwise the ordinary page
+    const hostKey = new URLSearchParams(location.search).get('host');
+    if (hostKey && /^[a-z0-9-]{1,40}$/.test(hostKey)) {
+      const found = await api(`/api/hosts/${hostKey}`, { cache: 'no-store' });
+      if (found.status === 200 && found.data && found.data.key === hostKey && found.data.name) {
+        state.host = found.data;
+        document.title = `Book a call with ${found.data.name}`;
+      }
+    }
 
     const token = new URLSearchParams(location.search).get('cancel');
     if (token) {

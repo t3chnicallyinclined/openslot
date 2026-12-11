@@ -1,6 +1,6 @@
 [package]
 name = "openslot"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A self-hosted booking page: pick a time, get a calendar invite. One small binary, no database."

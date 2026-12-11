@@ -47,6 +47,9 @@ pub struct NewEvent<'a> {
     pub start: DateTime<Utc>,
     pub minutes: i64,
     pub attendee: &'a str,
+    /// The host's own address, when the booking named one: a second guest, so the call lands on their
+    /// calendar too.
+    pub host_email: Option<&'a str>,
     pub summary: &'a str,
     pub description: &'a str,
     pub location: &'a str,
@@ -94,6 +97,16 @@ fn google_error(body: &[u8]) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         .take(60)
         .collect()
+}
+
+/// The guests of an event: the visitor, and the host when they have an address of their own (and it is
+/// not the visitor's).
+fn attendees(visitor: &str, host: Option<&str>) -> Value {
+    let mut guests = vec![json!({ "email": visitor })];
+    if let Some(h) = host.filter(|h| !h.eq_ignore_ascii_case(visitor)) {
+        guests.push(json!({ "email": h }));
+    }
+    Value::Array(guests)
 }
 
 fn meet_link(event: &Value) -> String {
@@ -268,7 +281,7 @@ impl Google {
             "description": ev.description,
             "start": { "dateTime": stamp(ev.start), "timeZone": ev.tz },
             "end": { "dateTime": stamp(end), "timeZone": ev.tz },
-            "attendees": [ { "email": ev.attendee } ],
+            "attendees": attendees(ev.attendee, ev.host_email),
             "guestsCanInviteOthers": false,
             "guestsCanModify": false,
             "reminders": { "useDefault": true },
@@ -379,7 +392,7 @@ impl Google {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use axum::Router;
     use axum::body::Bytes;
@@ -389,8 +402,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A Google on this machine. Other tests use it too, to see what an event was made with.
     #[derive(Default)]
-    struct Fake {
+    pub struct Fake {
         tokens: AtomicUsize,
         looks: AtomicUsize,
         deleted: AtomicUsize,
@@ -403,10 +417,11 @@ mod tests {
         slow_link: bool,
         /// Answer freeBusy with an error.
         busy_fails: bool,
-        seen: std::sync::Mutex<Vec<String>>,
+        /// Each event made (its address and body) and each busy-time question, as text.
+        pub seen: std::sync::Mutex<Vec<String>>,
     }
 
-    async fn serve(fake: Arc<Fake>) -> Google {
+    pub async fn serve(fake: Arc<Fake>) -> Google {
         let app = Router::new()
             .route(
                 "/token",
@@ -490,6 +505,7 @@ mod tests {
                 .with_timezone(&Utc),
             minutes: 30,
             attendee: "ada@example.com",
+            host_email: None,
             summary: "30-minute call with Sam",
             description: "fixed text",
             location: if meet { "" } else { "Phone call" },
@@ -529,6 +545,46 @@ mod tests {
         );
         // the host's zone, not a fixed one
         assert!(seen[0].contains(r#""timeZone":"Europe/London""#));
+    }
+
+    #[test]
+    fn the_host_is_a_second_guest_unless_it_is_the_visitor() {
+        assert_eq!(
+            attendees("ada@example.com", None),
+            json!([{"email": "ada@example.com"}])
+        );
+        assert_eq!(
+            attendees("ada@example.com", Some("alex@example.com")),
+            json!([{"email": "ada@example.com"}, {"email": "alex@example.com"}])
+        );
+        // the same inbox twice would be two invitations to one person
+        assert_eq!(
+            attendees("ada@example.com", Some("ADA@example.com")),
+            json!([{"email": "ada@example.com"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_with_an_address_is_invited_to_the_event_too() {
+        let fake = Arc::new(Fake::default());
+        let g = serve(fake.clone()).await;
+        let ev = NewEvent {
+            host_email: Some("alex@example.com"),
+            summary: "30-minute call with Alex Example",
+            ..event(true)
+        };
+        g.create(&ev).await.unwrap();
+        let seen = fake.seen.lock().unwrap();
+        let sent: Value = serde_json::from_str(seen[0].split_once(' ').unwrap().1).unwrap();
+        assert_eq!(
+            sent["attendees"],
+            json!([{"email": "ada@example.com"}, {"email": "alex@example.com"}])
+        );
+        assert_eq!(sent["summary"], "30-minute call with Alex Example");
+        assert!(
+            seen[0].contains("sendUpdates=all"),
+            "Google sends both invites"
+        );
     }
 
     #[tokio::test]

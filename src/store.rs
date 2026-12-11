@@ -58,6 +58,10 @@ pub struct Booked {
     /// The reference the page was opened with (`?ref=`), for the bookings API and the Slack notice only.
     #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    /// The key of the host whose link the page was opened from (`?host=`): named on the booking, in
+    /// the bookings API and in the Slack notice, and kept on the marker of a cancelled call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// When the booking last changed in a way a client of the bookings API should see: it was finished,
     /// or cancelled. Unix seconds, except that no two changes share a stamp (see `next_stamp`). Calls
     /// from before this was kept have 0 and are not listed.
@@ -401,7 +405,7 @@ impl Taken {
     }
 
     /// Frees the slot. The call stays on record as cancelled, with nothing of the visitor's but its time,
-    /// id and reference; what it was is handed back. An `Err` from the disk means the call is still
+    /// id, reference and host; what it was is handed back. An `Err` from the disk means the call is still
     /// booked.
     pub async fn cancel(&self, token: &str, now: i64) -> io::Result<Option<Booked>> {
         let gone = self
@@ -412,6 +416,7 @@ impl Taken {
                     start: was.start,
                     id: was.id.clone(),
                     reference: was.reference.clone(),
+                    host: was.host.clone(),
                     updated_at: next_stamp(list, now),
                     canceled: true,
                     ..Booked::default()

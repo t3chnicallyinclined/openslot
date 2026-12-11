@@ -9,6 +9,7 @@ mod booking;
 mod caldav;
 mod config;
 mod gcal;
+mod hosts;
 mod http;
 mod ics;
 mod limiter;
@@ -279,6 +280,22 @@ fn check() -> ExitCode {
             "on (GET /api/bookings with the API token)"
         } else {
             "off"
+        }
+    );
+    println!(
+        "Hosts:         {}",
+        if cfg.hosts.is_empty() {
+            "none (one page for everyone)".to_owned()
+        } else {
+            format!(
+                "{}: {} (a link ends ?host=<key>)",
+                cfg.hosts.len(),
+                cfg.hosts
+                    .iter()
+                    .map(|h| h.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         }
     );
     println!(

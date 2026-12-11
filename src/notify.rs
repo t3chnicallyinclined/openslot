@@ -49,12 +49,14 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
     // Google first, so both emails can say what happened. If it fails the booking still goes ahead on
     // the emailed invite (and the standing link, if one is set).
     let mut event = String::new();
+    let host = cfg.host_for(b.host.as_deref());
     if let Some(google) = &app.google {
         let new = gcal::NewEvent {
             start: b.start,
             minutes: cfg.minutes,
             attendee: &b.email,
-            summary: &booking::summary(cfg),
+            host_email: host.and_then(|h| h.email.as_deref()),
+            summary: &booking::summary(cfg, b.host.as_deref()),
             description: &b.event_description(cfg, &cancel_url),
             location: if b.phone_call { "Phone call" } else { "" },
             tz: cfg.tz.name(),
@@ -151,6 +153,7 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
                 phone_call: b.phone_call,
                 meet: &b.meet,
                 reference: b.reference.as_deref(),
+                host: host.map(|h| h.name.as_str()),
             },
         ),
     );
@@ -199,6 +202,7 @@ pub async fn cancelled(app: &App, b: &Booked) {
                 phone_call: b.phone_call,
                 meet: &b.meet,
                 reference: b.reference.as_deref(),
+                host: cfg.host_for(b.host.as_deref()).map(|h| h.name.as_str()),
             },
         ),
     );
@@ -346,7 +350,7 @@ pub fn spawn_background(app: &Shared) {
 mod tests {
     use super::*;
     use crate::http::Limits;
-    use crate::testutil::{FakeSmtp, TempDir, app, booked, open_starts, send};
+    use crate::testutil::{FakeSmtp, TempDir, app, booked, open_starts, sample_hosts, send};
     use crate::web::router;
     use axum::http::StatusCode;
     use serde_json::json;
@@ -968,5 +972,201 @@ mod tests {
             !open_starts(&router).await.contains(&start),
             "the slot is held"
         );
+    }
+
+    #[tokio::test]
+    async fn slack_names_the_host_of_a_booking_and_of_its_cancellation() {
+        let (url, seen) = crate::slack::tests::serve(vec![200]).await;
+        let dir = TempDir::new("slack-host");
+        let s = sample_hosts(&dir);
+        let shared = with_slack(
+            &dir,
+            &url,
+            &[
+                ("HOST_NAME", "Sam"),
+                ("HOSTS_FILE", s.hosts.as_str()),
+                ("PHOTOS_DIR", s.photos.as_str()),
+            ],
+        );
+        let router = router(shared.clone());
+        let all = open_starts(&router).await;
+        for (i, host) in [Some("alex"), None, Some("nobody")].into_iter().enumerate() {
+            let mut body = json!({"start": all[i], "name": "Ada", "email": format!("ada{i}@example.com"),
+                                  "mode": "phone", "phone": "5550100199", "zone": "UTC"});
+            if let Some(h) = host {
+                body["host"] = json!(h);
+            }
+            let from = format!("203.0.113.{}", 160 + i);
+            let (st, _, r) = send(&router, "POST", "/api/book", &from, &[], body).await;
+            assert_eq!(st, StatusCode::OK, "{r}");
+        }
+        shared.jobs.idle().await;
+        let texts = |seen: &std::sync::Mutex<Vec<String>>| -> Vec<String> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    serde_json::from_str::<serde_json::Value>(b).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        let sent = texts(&seen);
+        assert_eq!(sent.len(), 3);
+        // the notices come in the order the tasks ran, so find each by its visitor
+        let by = |who: &str| sent.iter().find(|t| t.contains(who)).unwrap();
+        // the line says who the call was for; the first line keeps the name from the settings
+        assert!(
+            by("ada0@").starts_with("New booking: 30-minute call with Sam\n")
+                && by("ada0@").contains("\nCall: Phone call\nHost: Alex Example"),
+            "{sent:?}"
+        );
+        assert!(!by("ada1@").contains("Host:") && !by("ada2@").contains("Host:"));
+        // cancelling the first says it again
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        let token = serde_json::from_str::<serde_json::Value>(&saved).unwrap()[0]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/cancel",
+            "203.0.113.170",
+            &[],
+            json!({"token": token, "confirm": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        shared.jobs.idle().await;
+        let sent = texts(&seen);
+        let cancelled: Vec<&String> = sent.iter().filter(|t| t.starts_with("Cancelled")).collect();
+        assert_eq!(cancelled.len(), 1, "{sent:?}");
+        assert!(cancelled[0].contains("\nHost: Alex Example"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn the_visitors_mail_says_who_the_call_is_with() {
+        let dir = TempDir::new("mail-host");
+        let smtp = FakeSmtp::start(QUICK).await;
+        let s = sample_hosts(&dir);
+        let app = app(
+            &dir,
+            &[
+                ("HOST_NAME", "Sam"),
+                ("HOSTS_FILE", s.hosts.as_str()),
+                ("PHOTOS_DIR", s.photos.as_str()),
+            ],
+            Some(smtp.port),
+            Limits::default(),
+        );
+        let router = router(app.clone());
+        let all = open_starts(&router).await;
+        for (i, host) in [Some("alex"), None].into_iter().enumerate() {
+            let mut body = json!({"start": all[i], "name": "Zed", "email": format!("zed{i}@example.com"),
+                                  "mode": "phone", "phone": "555 0100 4242"});
+            if let Some(h) = host {
+                body["host"] = json!(h);
+            }
+            let from = format!("203.0.113.{}", 180 + i);
+            let (st, _, r) = send(&router, "POST", "/api/book", &from, &[], body).await;
+            assert_eq!(st, StatusCode::OK, "{r}");
+        }
+        let mail = smtp.messages();
+        assert_eq!(mail.len(), 4);
+        // owner, visitor, owner, visitor
+        let (named, plain) = (&mail[1], &mail[3]);
+        assert!(named.contains("To: zed0@example.com"), "{named}");
+        assert!(
+            named.contains("Your 30-minute call with Alex Example is booked")
+                && named.contains("Alex Example will call you"),
+            "{named}"
+        );
+        assert!(plain.contains("To: zed1@example.com"), "{plain}");
+        assert!(
+            plain.contains("Your 30-minute call with Sam is booked")
+                && plain.contains("Sam will call you")
+                && !plain.contains("Alex"),
+            "{plain}"
+        );
+    }
+
+    #[tokio::test]
+    async fn google_gets_the_hosts_name_in_the_title_and_the_host_as_a_second_guest() {
+        let fake = std::sync::Arc::new(crate::gcal::tests::Fake::default());
+        let google = crate::gcal::tests::serve(fake.clone()).await;
+        let dir = TempDir::new("google-host");
+        let s = sample_hosts(&dir);
+        let mut shared = app(
+            &dir,
+            &[
+                ("HOST_NAME", "Sam"),
+                ("HOSTS_FILE", s.hosts.as_str()),
+                ("PHOTOS_DIR", s.photos.as_str()),
+            ],
+            None,
+            Limits::default(),
+        );
+        std::sync::Arc::get_mut(&mut shared).unwrap().google = Some(google);
+        let router = router(shared.clone());
+        let all = open_starts(&router).await;
+        // (the visitor's address, the host key sent)
+        let bookings = [
+            ("ada@example.com", Some("alex")),
+            ("bob@example.com", Some("sam")),
+            ("cy@example.com", None),
+            ("dee@example.com", Some("nobody")),
+            // the host booking their own link: one invitation, not two
+            ("ALEX@example.com", Some("alex")),
+        ];
+        for (i, (email, host)) in bookings.into_iter().enumerate() {
+            let mut body = json!({"start": all[i], "name": "V", "email": email, "mode": "video", "zone": "UTC"});
+            if let Some(h) = host {
+                body["host"] = json!(h);
+            }
+            let from = format!("203.0.113.{}", 190 + i);
+            let (st, _, r) = send(&router, "POST", "/api/book", &from, &[], body).await;
+            assert_eq!(st, StatusCode::OK, "{r}");
+        }
+        let events: Vec<serde_json::Value> = fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("/calendars/"))
+            .map(|s| serde_json::from_str(s.split_once(' ').unwrap().1).unwrap())
+            .collect();
+        assert_eq!(events.len(), 5);
+        let guests = |e: &serde_json::Value| -> Vec<String> {
+            e["attendees"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["email"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // the host's name is the title, and the host's address is a guest next to the visitor's
+        assert_eq!(events[0]["summary"], "30-minute call with Alex Example");
+        assert!(
+            events[0]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Your 30-minute call with Alex Example.\n")
+        );
+        assert_eq!(guests(&events[0]), ["ada@example.com", "alex@example.com"]);
+        // a host with no address is named, and no second guest is invented
+        assert_eq!(events[1]["summary"], "30-minute call with Sam Sample");
+        assert_eq!(guests(&events[1]), ["bob@example.com"]);
+        // no host, or one the file does not have: as before
+        for e in [&events[2], &events[3]] {
+            assert_eq!(e["summary"], "30-minute call with Sam");
+        }
+        assert_eq!(guests(&events[2]), ["cy@example.com"]);
+        assert_eq!(guests(&events[3]), ["dee@example.com"]);
+        assert_eq!(guests(&events[4]), ["ALEX@example.com"]);
+        // the host's address is not in anything the visitor was shown
+        assert!(!events[2].to_string().contains("alex@example.com"));
     }
 }
