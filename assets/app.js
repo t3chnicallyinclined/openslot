@@ -12,6 +12,7 @@
     month: '',         // YYYY-MM
     day: '',           // YYYY-MM-DD in the shown zone
     picked: '',        // chosen slot start
+    ref: '',           // the address's ?ref=, when it is plausible; passed on with the booking, never shown
   };
 
   // ---- small helpers -------------------------------------------------------------------------
@@ -241,6 +242,7 @@
         zone: state.visitorZone,
         website: fd.get('website') || '',
       };
+      if (state.ref) body.ref = state.ref;
       const { status, data } = await post('/api/book', body);
       if (status === 200 && data.ok) { doneView(data); return; }
       submit.disabled = false; submit.textContent = 'Confirm booking';
@@ -353,6 +355,10 @@
     state.visitorZone = validZone(browser) ? browser : cfg.data.tz;
     state.zone = state.visitorZone;
     document.title = `${cfg.data.event} with ${cfg.data.host}`;
+
+    // 1 to 200 of letters, digits and . _ : ~ - ; anything else is ignored (the server checks again)
+    const ref = new URLSearchParams(location.search).get('ref');
+    if (ref && /^[A-Za-z0-9._:~-]{1,200}$/.test(ref)) state.ref = ref;
 
     const token = new URLSearchParams(location.search).get('cancel');
     if (token) {

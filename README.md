@@ -137,6 +137,14 @@ Each link then carries a signed pass (a JWT) for that one room. The visitor's pa
 
    Optionally `GOOGLE_CALENDAR=you@example.com` to use a calendar other than your main one.
 
+   If you would rather the refresh token never appear on the screen (a shared terminal, a screen recording, a log), add `--env-file`:
+
+   ```sh
+   openslot google-auth --env-file google.env
+   ```
+
+   It then writes the same three lines to `google.env` and prints only `Wrote google.env`. The file must not exist yet (an existing file is never overwritten), and on Linux and macOS only you can read it. Add its lines to your `.env`, or pass the file to Docker with `--env-file`, and delete it when you are done.
+
 Busy times are looked up at most once a minute, and checked again for the one slot at the moment someone books. If Google cannot be reached, the page offers your normal hours and the problem is logged. A booking never fails because Google did: the emailed invite is used instead.
 
 ## Use your own calendar (CalDAV)
@@ -161,6 +169,46 @@ CALDAV_PASSWORD=...
 There is no video link from a calendar like this, so set `MEET_URL` if you take video calls. Use Google or CalDAV, not both.
 
 Busy times are asked for with the standard free/busy report, at most once a minute, and again for the one slot at the moment someone books. An event you marked as "free" does not hide a slot. If the calendar cannot be reached, the page offers your normal hours and the problem is logged. A booking never fails because the calendar did: you get the emailed invite instead.
+
+## Get a Slack notice
+
+openslot can post one short message to a Slack channel when a call is booked and when one is cancelled. In Slack, make an [incoming webhook](https://api.slack.com/messaging/webhooks) for the channel and put its address in `.env`:
+
+```sh
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
+```
+
+It must start with `https://hooks.slack.com/`, or openslot refuses to start and says so. The address is a secret: anyone who has it can post to your channel. It is never written to the log, and neither is anything Slack answers beyond the status code.
+
+A message says what happened, the visitor's name and email, the start time in your time zone, whether it is a video or phone call, the video link if there is one, and the reference (`Ref:`, see below) if there is one. It does not include the phone number or the note. What the visitor typed has `&`, `<` and `>` written out, so a name cannot turn into a Slack link or a mention.
+
+The message is sent after the visitor has their answer, so Slack being slow or down never holds a booking up. It is tried at most twice, with 10 seconds for each try. If both fail, the booking stands and one line with the status goes in the log.
+
+## Pass a reference along with a booking
+
+If you send people to the booking page from somewhere you want to track (a campaign, a form, a person), put a reference on the address:
+
+```
+https://book.example.com/?ref=spring-mailing-42
+```
+
+The page passes it on with the booking. It may be 1 to 200 letters, digits, and the characters `. _ : ~ -`; anything else is ignored without a word, and the booking is made as usual. The visitor never sees it: it is not on the page, and not in any email to them. It is kept with the booking (and with its cancellation) and appears in the Slack notice and in the bookings API below.
+
+## Read bookings from another program
+
+A program of yours can ask openslot what has been booked or cancelled. This is off until you set a token. Make a long random one (at least 32 characters, no spaces):
+
+```sh
+API_TOKEN=put-a-long-random-value-here
+```
+
+Then ask for what changed after a time, with the token in an `Authorization` header (see "The API" for the answer):
+
+```sh
+curl -H "Authorization: Bearer $API_TOKEN" "https://book.example.com/api/bookings?since=0"
+```
+
+Keep the largest `updated_at` you were given and ask again from it: you get exactly what is new, nothing twice and nothing missed. The answer has no names or email addresses, only the reference you put on the address, so you can tell whose booking it is. With no `API_TOKEN` the address answers `404`, as if it did not exist.
 
 ## Put it on your site
 
@@ -228,6 +276,8 @@ Every setting is an environment variable. A bad value stops the program at start
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | none | Turn on Google Calendar. All three or none. Get them with `openslot google-auth`. |
 | `GOOGLE_CALENDAR` | `primary` | Which calendar to use. |
 | `CALDAV_URL`, `CALDAV_USER`, `CALDAV_PASSWORD` | none | Turn on your own CalDAV calendar. All three or none, and not together with Google. `CALDAV_URL` is the `https://` address of one calendar. |
+| `SLACK_WEBHOOK_URL` | none | Posts a notice to Slack for each booking and cancellation. Must start with `https://hooks.slack.com/`. A secret. |
+| `API_TOKEN` | none | Turns on `GET /api/bookings` for a program that polls. At least 32 characters, no spaces. A secret. Unset, the address answers `404`. |
 | `ACCENT_COLOR` | `#2563eb` | Button and highlight colour. |
 | `LOGO_URL` | none | An `https://` image shown at the top of the page. Visitors' browsers load it from that site. |
 | `HIDE_CREDIT` | `false` | `true` leaves the small "openslot" link off the page. |
@@ -268,13 +318,29 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
  "mode":"phone","phone":"+1 555 010 0199","note":"Optional text","zone":"Europe/Paris","website":""}
 ```
 
-`mode` is `video` or `phone` (optional if only one is on). `phone` is needed for phone calls. `zone` is the visitor's IANA time zone, used to write times in their email (a missing or unknown zone falls back to the host's). `website` is a honeypot and must stay empty. Answers: `200` with `{"ok":true,"message":"Booked.","when":"...","how":"...","email":true}`, `400` with a message naming the field, `409` if the time is no longer free (or that address already has an upcoming call), `429` when rate limited, and `503` if the booking could not be saved or nobody could be told about it (then nothing is booked and the time stays open).
+`mode` is `video` or `phone` (optional if only one is on). `phone` is needed for phone calls. `zone` is the visitor's IANA time zone, used to write times in their email (a missing or unknown zone falls back to the host's). `website` is a honeypot and must stay empty. `ref` is optional: a reference of 1 to 200 characters from letters, digits and `. _ : ~ -`; any other value is ignored, not an error. Answers: `200` with `{"ok":true,"message":"Booked.","when":"...","how":"...","email":true}`, `400` with a message naming the field, `409` if the time is no longer free (or that address already has an upcoming call), `429` when rate limited, and `503` if the booking could not be saved or nobody could be told about it (then nothing is booked and the time stays open).
 
 **`POST /api/cancel`** with `{"token":"..."}` returns which call the token is for and changes nothing. With `{"token":"...","confirm":true}` it cancels the call. The token is the one in the cancel link (`/?cancel=<token>`). Answers `200`, `404` if no upcoming call matches, or `503` if the change could not be saved (then the call is still booked).
 
+**`GET /api/bookings?since=<unix seconds>`** lists the calls that have changed after that time. It needs `API_TOKEN` to be set and the header `Authorization: Bearer <API_TOKEN>`:
+
+```json
+{"bookings":[
+  {"id":"9f2c1d0e5a7b4c3d8e6f0a1b2c3d4e5f","ref":"spring-mailing-42","starts_at":1796050800,
+   "ends_at":1796052600,"state":"booked","updated_at":1795900000},
+  {"id":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","ref":null,"starts_at":1796137200,
+   "ends_at":1796139000,"state":"canceled","updated_at":1795900123}]}
+```
+
+- `id` names the booking for good: the same id comes back when it is cancelled. It is not the cancel token. `ref` is the reference it was booked with, or `null`.
+- `starts_at` and `ends_at` are Unix seconds. `state` is `booked` or `canceled`. `updated_at` is when it last changed (booked, or cancelled). Each change has a stamp of its own, so asking again with `since` set to the largest `updated_at` you have seen gives you everything newer, once.
+- Oldest change first, at most 500 in one answer. If there are more, the answer also has `"more":true`: ask again from the last `updated_at`. A call being booked is listed when it is finished, not before. `since` left out means 0.
+- No names, email addresses, phone numbers or notes are in it.
+- A missing or wrong token is a bare `401` with no body. `404` when `API_TOKEN` is not set. `400` when `since` is not a whole number. `429` after 120 requests a minute from one address. Calls booked before this was added (0.4.0) are not listed.
+
 **`GET /healthz`** returns `ok`.
 
-Limits: 6 booking attempts per address per hour (an IPv6 address counts as its /64), 60 slot reads per minute, 20 cancel requests per ten minutes, and `MAX_BOOKINGS_PER_HOUR` (default 20) new bookings per hour in total, which answers `429` for everyone once it is reached. A request must send its headers within 10 seconds and its body within 10 seconds, and no request may take longer than 90 seconds. Every `/api` answer carries `Cache-Control: no-store`. The page's own files carry an `ETag`, so a browser that already has them is answered `304` with no body.
+Limits: 6 booking attempts per address per hour (an IPv6 address counts as its /64), 60 slot reads per minute, 20 cancel requests per ten minutes, 120 bookings API reads per minute, and `MAX_BOOKINGS_PER_HOUR` (default 20) new bookings per hour in total, which answers `429` for everyone once it is reached. A request must send its headers within 10 seconds and its body within 10 seconds, and no request may take longer than 90 seconds. Every `/api` answer carries `Cache-Control: no-store`. The page's own files carry an `ETag`, so a browser that already has them is answered `304` with no body.
 
 ## What it stores
 
@@ -288,8 +354,9 @@ One JSON file (`BOOK_FILE`), rewritten whole each time it changes (a new file is
 - The start time, the visitor's name and email, and the secret cancel token.
 - A few small extras so later emails are right: the visitor's time zone name, whether the call is by phone, the video link, a "reminder sent" flag, a "still being booked" flag that is there only for the few seconds until the emails are out, and the ids of the calendar event or emailed invite (so a cancel can remove them).
 - Only if there is neither email nor a calendar, the phone number and note too, because otherwise nobody could read them.
+- For the bookings API: an id, the reference from the page address if there was one, and the time of the last change.
 
-A call is removed from the file when it is cancelled, and a call that has finished is removed within a minute of being more than seven days past (the server checks once a minute and rewrites the file when it removes something). Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log, and neither is the text of any mail server or Google error (only a status code or error class). See [SECURITY.md](SECURITY.md).
+When a call is cancelled, the visitor's name, email, phone number, note, video link and cancel token are removed from the file at once. What stays is a small marker (the time, the id, the reference, and that it was cancelled) so the bookings API can report the cancellation. A call that has finished, cancelled or not, is removed within a minute of being more than seven days past (the server checks once a minute and rewrites the file when it removes something). Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log, nor is the Slack address or the API token, and neither is the text of any mail server or Google error (only a status code or error class). See [SECURITY.md](SECURITY.md).
 
 ### Who sees what, and what leaves your server
 
@@ -298,6 +365,7 @@ A call is removed from the file when it is cancelled, and a call that has finish
 - **Your own calendar.** With CalDAV on, the event on your calendar holds the visitor's name, email address, phone number, note and the cancel link, the same details as your email about the booking. They go to the server in `CALDAV_URL` and nowhere else.
 - **Your logo.** If you set `LOGO_URL`, the visitor's browser loads that image from the other site, which then sees their address and the page address. Leave it empty to load nothing from other origins. (The page's content security policy allows exactly that one origin for images.)
 - **Email.** Mail goes through the SMTP server you configure, so that provider sees it.
+- **Slack.** With `SLACK_WEBHOOK_URL` set, the visitor's name and email address, the time, the kind of call, the video link and the reference go to Slack in the notice. Not the phone number or the note.
 
 A file that exists but cannot be read stops the program at start, so a damaged file is never silently replaced by an empty one.
 
