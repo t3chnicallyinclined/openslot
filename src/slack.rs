@@ -32,6 +32,8 @@ pub struct Notice<'a> {
     /// The visitor's video link, if the call has one.
     pub meet: &'a str,
     pub reference: Option<&'a str>,
+    /// The name of the host whose link the visitor booked from, when there was one.
+    pub host: Option<&'a str>,
 }
 
 /// Slack reads `&`, `<` and `>` as markup, so text from a visitor has them written out.
@@ -55,6 +57,9 @@ fn message(cfg: &Config, what: &str, n: &Notice) -> String {
             "Video call"
         },
     );
+    if let Some(host) = n.host {
+        text += &format!("\nHost: {}", escape(host));
+    }
     if !n.phone_call && !n.meet.is_empty() {
         text += &format!("\nVideo: {}", escape(n.meet));
     }
@@ -206,6 +211,7 @@ pub mod tests {
             phone_call: false,
             meet: "https://meet.example.com/abc?x=1&y=2",
             reference,
+            host: None,
         }
     }
 
@@ -247,6 +253,24 @@ pub mod tests {
             text.contains("Call: Phone call") && !text.contains("Video:"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_booking_from_a_hosts_link_names_the_host() {
+        let cfg = config(&[("EVENT_NAME", "Intro call"), ("HOST_NAME", "Sam")]);
+        let named = Notice {
+            host: Some("Alex <Example> & Co"),
+            ..notice("Ada", Some("campaign:42"))
+        };
+        let text = booked(&cfg, &named);
+        assert!(
+            text.contains("\nCall: Video call\nHost: Alex &lt;Example&gt; &amp; Co\nVideo: "),
+            "{text}"
+        );
+        assert!(text.ends_with("Ref: campaign:42"), "{text}");
+        assert!(cancelled(&cfg, &named).contains("\nHost: Alex &lt;Example&gt; &amp; Co"));
+        // without one the message has no Host line at all
+        assert!(!booked(&cfg, &notice("Ada", None)).contains("Host:"));
     }
 
     #[test]

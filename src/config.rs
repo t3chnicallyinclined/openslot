@@ -10,6 +10,7 @@ use chrono::Duration;
 use chrono_tz::Tz;
 use lettre::message::Mailbox;
 
+use crate::hosts::{self, Host, Hosts};
 use crate::meet::{self, Meet};
 use crate::schedule::{self, Schedule};
 
@@ -129,6 +130,10 @@ pub struct Config {
     /// `API_TOKEN`: the secret a polling client sends to read `/api/bookings`. A secret. Unset, the
     /// route does not exist.
     pub api_token: Option<String>,
+    /// `HOSTS_FILE`: the people a link can name with `?host=<key>`. Empty when unset.
+    pub hosts: Hosts,
+    /// `PHOTOS_DIR`: the folder `/photos/<file>` is served from.
+    pub photos_dir: Option<PathBuf>,
 }
 
 /// The Slack incoming webhook address: `https://hooks.slack.com/...`. The address is a secret, so no
@@ -619,6 +624,23 @@ impl Config {
         let api_token = get(l, "API_TOKEN")
             .map(|v| named("API_TOKEN", parse_api_token(&v)))
             .transpose()?;
+        let photos_dir = match get(l, "PHOTOS_DIR") {
+            None => None,
+            Some(v) => {
+                let dir = PathBuf::from(v);
+                if !dir.is_dir() {
+                    return Err(format!("PHOTOS_DIR: {} is not a folder", dir.display()));
+                }
+                Some(dir)
+            }
+        };
+        let hosts = match get(l, "HOSTS_FILE") {
+            None => Hosts::default(),
+            Some(v) => named(
+                "HOSTS_FILE",
+                hosts::load(&PathBuf::from(v), photos_dir.as_deref()),
+            )?,
+        };
 
         Ok(Config {
             business,
@@ -648,12 +670,24 @@ impl Config {
             reminder_hours,
             slack_webhook,
             api_token,
+            hosts,
+            photos_dir,
         })
     }
 
     /// The name shown as the person taking the call.
     pub fn host_label(&self) -> &str {
         self.host.as_deref().unwrap_or(&self.business)
+    }
+
+    /// The host a link named, if the list has one under that key.
+    pub fn host_for(&self, key: Option<&str>) -> Option<&Host> {
+        self.hosts.get(key?)
+    }
+
+    /// Who the call is with, in words the visitor reads: the named host, else `host_label`.
+    pub fn speaker(&self, key: Option<&str>) -> &str {
+        self.host_for(key).map_or(self.host_label(), |h| &h.name)
     }
 
     pub fn cancel_url(&self, token: &str) -> String {
@@ -688,7 +722,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::try_config as cfg;
+    use crate::testutil::{TempDir, sample_hosts, try_config as cfg};
 
     fn err(pairs: &[(&str, &str)]) -> String {
         match cfg(pairs) {
@@ -719,6 +753,64 @@ mod tests {
             ),
             ("acme", "jitsi", "*")
         );
+    }
+
+    #[test]
+    fn hosts_and_photos_are_read_at_start_and_a_bad_one_names_its_setting_and_entry() {
+        let dir = TempDir::new("config-hosts");
+        let s = sample_hosts(&dir);
+        let c = cfg(&[
+            ("HOST_NAME", "Sam"),
+            ("HOSTS_FILE", s.hosts.as_str()),
+            ("PHOTOS_DIR", s.photos.as_str()),
+        ])
+        .unwrap();
+        assert_eq!(c.hosts.len(), 2);
+        assert_eq!(
+            c.photos_dir.as_deref(),
+            Some(std::path::Path::new(&s.photos))
+        );
+        // who the call is with: the named host, else the one in the settings
+        assert_eq!(c.speaker(Some("alex")), "Alex Example");
+        assert_eq!(c.speaker(Some("nobody")), "Sam");
+        assert_eq!(c.speaker(None), "Sam");
+        assert!(c.host_for(Some("sam")).is_some() && c.host_for(None).is_none());
+        // neither set: nothing changes
+        let c = cfg(&[]).unwrap();
+        assert!(c.hosts.is_empty() && c.photos_dir.is_none());
+        // a folder of photos with no list is fine
+        assert!(
+            cfg(&[("PHOTOS_DIR", s.photos.as_str())])
+                .unwrap()
+                .photos_dir
+                .is_some()
+        );
+        // the problems stop the start, each naming the setting
+        let e = err(&[("HOSTS_FILE", "/no/such/hosts.json")]);
+        assert!(e.starts_with("HOSTS_FILE: cannot read"), "{e}");
+        let e = err(&[("PHOTOS_DIR", "/no/such/folder")]);
+        assert!(
+            e.starts_with("PHOTOS_DIR: ") && e.contains("is not a folder"),
+            "{e}"
+        );
+        let e = err(&[("PHOTOS_DIR", s.hosts.as_str())]);
+        assert!(e.starts_with("PHOTOS_DIR: "), "{e}");
+        let e = err(&[("HOSTS_FILE", s.hosts.as_str())]);
+        assert!(
+            e.starts_with("HOSTS_FILE: host 1 (\"alex\"): photo \"alex.jpg\" needs PHOTOS_DIR"),
+            "{e}"
+        );
+        let broken = dir.path().join("broken.json");
+        std::fs::write(
+            &broken,
+            r#"[{"key":"alex","name":"Alex"},{"key":"bob"},{"key":"cy","name":"Cy"}]"#,
+        )
+        .unwrap();
+        let e = err(&[("HOSTS_FILE", broken.to_str().unwrap())]);
+        assert_eq!(e, "HOSTS_FILE: host 2 (\"bob\"): name is missing");
+        std::fs::write(&broken, "not json").unwrap();
+        let e = err(&[("HOSTS_FILE", broken.to_str().unwrap())]);
+        assert!(e.starts_with("HOSTS_FILE: is not valid JSON"), "{e}");
     }
 
     #[test]

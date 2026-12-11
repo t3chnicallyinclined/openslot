@@ -2,12 +2,13 @@
 //!
 //! Never logged: names, emails, phone numbers, notes, cancel tokens, SMTP, Google or calendar credentials.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -23,6 +24,7 @@ use crate::booking::{self, Booking};
 use crate::caldav::CalDav;
 use crate::config::Config;
 use crate::gcal::Google;
+use crate::hosts;
 use crate::http::{self, Jobs, Limits, client_ip, read_body, reply};
 use crate::limiter::Limiter;
 use crate::mail::Mailer;
@@ -41,6 +43,10 @@ const SLOT_READS_PER_MINUTE: usize = 60;
 const CANCELS_PER_TEN_MINUTES: usize = 20;
 /// Bookings API reads per address per minute: a poller asks every few seconds at the most.
 const API_READS_PER_MINUTE: usize = 120;
+/// Host card reads per address per minute: one for each page that is opened.
+const HOST_READS_PER_MINUTE: usize = 60;
+/// How long a browser may keep a photo without asking again.
+const PHOTO_CACHE: &str = "public, max-age=86400";
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -101,10 +107,13 @@ pub struct App {
     slots_limiter: Limiter,
     cancel_limiter: Limiter,
     api_limiter: Limiter,
+    hosts_limiter: Limiter,
     /// New bookings per hour across all visitors (`MAX_BOOKINGS_PER_HOUR`).
     site_limiter: Limiter,
     pub limits: Limits,
     index: Asset,
+    /// The page for each host's link, with that host in its title and link preview.
+    host_pages: HashMap<String, Asset>,
     js: Asset,
     css: Asset,
     pub headers: Vec<(HeaderName, HeaderValue)>,
@@ -135,6 +144,15 @@ impl App {
             cfg.accent,
             ink_for(&cfg.accent)
         );
+        let host_pages: HashMap<String, Asset> = cfg
+            .hosts
+            .iter()
+            .map(|h| {
+                let html = hosts::page(INDEX_HTML, h, &cfg.public_url);
+                let page = Asset::new("text/html; charset=utf-8", Bytes::from(html));
+                (h.key.clone(), page)
+            })
+            .collect();
         let hour = Duration::from_secs(3600);
         Ok(Arc::new(App {
             site_limiter: Limiter::new(cfg.max_bookings_per_hour.max(1), hour),
@@ -150,10 +168,12 @@ impl App {
             slots_limiter: Limiter::new(SLOT_READS_PER_MINUTE, Duration::from_secs(60)),
             cancel_limiter: Limiter::new(CANCELS_PER_TEN_MINUTES, Duration::from_secs(600)),
             api_limiter: Limiter::new(API_READS_PER_MINUTE, Duration::from_secs(60)),
+            hosts_limiter: Limiter::new(HOST_READS_PER_MINUTE, Duration::from_secs(60)),
             index: Asset::new(
                 "text/html; charset=utf-8",
                 Bytes::from_static(INDEX_HTML.as_bytes()),
             ),
+            host_pages,
             js: Asset::new(
                 "text/javascript; charset=utf-8",
                 Bytes::from_static(APP_JS.as_bytes()),
@@ -188,6 +208,14 @@ impl App {
         })
     }
 
+    /// The booking page for this address: the one for the host in `?host=`, if the hosts file has that
+    /// host, else the ordinary page.
+    fn page_for(&self, uri: &Uri) -> &Asset {
+        query_value(uri.query(), "host")
+            .and_then(|key| self.host_pages.get(&key))
+            .unwrap_or(&self.index)
+    }
+
     /// Forgets clients that have been quiet for a whole window.
     pub fn prune_limiters(&self) {
         for l in [
@@ -195,6 +223,7 @@ impl App {
             &self.slots_limiter,
             &self.cancel_limiter,
             &self.api_limiter,
+            &self.hosts_limiter,
         ] {
             l.prune();
         }
@@ -205,7 +234,11 @@ pub fn router(app: Shared) -> Router {
     Router::new()
         .route(
             "/",
-            get(|State(app): State<Shared>, h: HeaderMap| async move { app.index.serve(&h) }),
+            get(
+                |State(app): State<Shared>, h: HeaderMap, uri: Uri| async move {
+                    app.page_for(&uri).serve(&h)
+                },
+            ),
         )
         .route(
             "/app.js",
@@ -221,6 +254,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/book", post(book_handler))
         .route("/api/cancel", post(cancel_handler))
         .route("/api/bookings", get(bookings_handler))
+        .route("/api/hosts/{key}", get(host_handler))
+        .route("/photos/{file}", get(photo_handler))
         .route("/healthz", get(|| async { "ok" }))
         .layer(tower::limit::ConcurrencyLimitLayer::new(
             app.limits.in_flight,
@@ -400,6 +435,7 @@ async fn book(app: Shared, mut b: Booking) -> Response {
         // until the emails are out; with nobody to tell there is nothing to finish
         pending: !keep,
         reference: b.reference.clone(),
+        host: b.host.clone(),
         ..Booked::default()
     };
     // The slot is decided and written in one step, one booking at a time, so two visitors cannot take
@@ -493,7 +529,70 @@ fn since_of(query: Option<&str>) -> Option<i64> {
     }
 }
 
-/// One booking as the bookings API tells it. Nothing the visitor typed is in it.
+/// The first value of `name` in a query string, decoded.
+fn query_value(query: Option<&str>, name: &str) -> Option<String> {
+    let url = reqwest::Url::parse(&format!("http://openslot.invalid/?{}", query?)).ok()?;
+    url.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// `GET /api/hosts/<key>`: the host's card, for a page that wants to show it. No email address. `404` for
+/// a key the hosts file does not have.
+async fn host_handler(
+    State(app): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    if !app.hosts_limiter.allow(client_ip(&app.cfg, &headers, peer)) {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests. Please wait a moment.",
+        );
+    }
+    match app.cfg.hosts.get(&key) {
+        Some(host) => Json(host.card(&app.cfg.public_url)).into_response(),
+        None => reply(StatusCode::NOT_FOUND, "There is no such host."),
+    }
+}
+
+/// A file of `PHOTOS_DIR`, read in one piece (the limit is 2 MB). `None` if it is not there, not a plain
+/// file, or too big.
+fn read_photo(dir: std::path::PathBuf, name: String) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(dir.join(name)).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(hosts::MAX_PHOTO_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= hosts::MAX_PHOTO_BYTES).then_some(bytes)
+}
+
+/// `GET /photos/<file>`: a photo from `PHOTOS_DIR`, and nothing else. The name must be a key and one of
+/// four extensions, so there is no path to walk out along, no listing, and nothing that is not a photo.
+async fn photo_handler(State(app): State<Shared>, Path(file): Path<String>) -> Response {
+    let (Some(dir), Some(kind)) = (app.cfg.photos_dir.clone(), hosts::photo_type(&file)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || read_photo(dir, file)).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, PHOTO_CACHE),
+        ],
+        Body::from(bytes),
+    )
+        .into_response()
+}
+
+/// One booking as the bookings API tells it. Nothing the visitor typed is in it. `host` is the key of the
+/// host whose link they booked from, or `null`.
 fn api_row(b: &Booked, minutes: i64) -> serde_json::Value {
     json!({
         "id": b.id,
@@ -502,6 +601,7 @@ fn api_row(b: &Booked, minutes: i64) -> serde_json::Value {
         "ends_at": b.start + minutes * 60,
         "state": if b.canceled { "canceled" } else { "booked" },
         "updated_at": b.updated_at,
+        "host": b.host,
     })
 }
 
@@ -632,7 +732,7 @@ async fn cancel(app: Shared, token: String) -> Response {
 mod tests {
     use super::*;
     use crate::http::MAX_BODY;
-    use crate::testutil::{TempDir, app, open_starts, send, send_raw};
+    use crate::testutil::{TempDir, app, open_starts, sample_hosts, send, send_raw};
     use serde_json::Value;
 
     fn visit(start: &str, email: &str) -> Value {
@@ -1341,8 +1441,17 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["ends_at", "id", "ref", "starts_at", "state", "updated_at"]
+            [
+                "ends_at",
+                "host",
+                "id",
+                "ref",
+                "starts_at",
+                "state",
+                "updated_at"
+            ]
         );
+        assert_eq!(one["host"], Value::Null, "no host link, no host");
         assert!(
             serde_json::from_str::<Value>(&text)
                 .unwrap()
@@ -1428,5 +1537,308 @@ mod tests {
         }
         // and its time is on offer again
         assert!(open_starts(&api).await.contains(&all[0]));
+    }
+
+    /// A site with the two sample hosts and their photos folder, and the bookings API on.
+    fn host_site(dir: &TempDir) -> Router {
+        let s = sample_hosts(dir);
+        site(
+            dir,
+            &[
+                ("HOSTS_FILE", s.hosts.as_str()),
+                ("PHOTOS_DIR", s.photos.as_str()),
+                ("API_TOKEN", API_TOKEN),
+                ("PUBLIC_URL", "https://book.example.com"),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn a_hosts_link_gets_its_own_title_and_any_other_key_gets_the_ordinary_page() {
+        let dir = TempDir::new("host-page");
+        let router = host_site(&dir);
+        let get = async |uri: &str| {
+            send_raw(&router, "GET", uri, "203.0.113.130", &[], Body::empty()).await
+        };
+        let (st, h, ordinary) = get("/").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(ordinary.contains("<title>Book a time</title>"));
+        let (st, host_headers, alex) = get("/?host=alex").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            alex.contains("<title>Book a call with Alex Example</title>"),
+            "{alex}"
+        );
+        assert!(alex.contains("og:description\" content=\"Happy to talk it through.\""));
+        assert!(alex.contains("og:image\" content=\"https://book.example.com/photos/alex.jpg\""));
+        assert!(alex.contains("/app.js") && !alex.contains("<script>"));
+        assert_ne!(host_headers["etag"], h["etag"]);
+        // a reference alongside it changes nothing about the page
+        assert_eq!(get("/?ref=spring-42&host=alex").await.2, alex);
+        // a host with only a name has a title and no picture in its preview
+        let (_, _, sam) = get("/?host=sam").await;
+        assert!(sam.contains("<title>Book a call with Sam Sample</title>"));
+        assert!(!sam.contains("og:image"));
+        // anything else is today's page, byte for byte
+        for odd in [
+            "/?host=nobody",
+            "/?host=Alex",
+            "/?host=",
+            "/?host",
+            "/?host=alex%00",
+            "/?host=%3Cscript%3E",
+            "/?other=alex",
+        ] {
+            let (st, h2, body) = get(odd).await;
+            assert_eq!(st, StatusCode::OK, "{odd}");
+            assert_eq!(body, ordinary, "{odd}");
+            assert_eq!(h2["etag"], h["etag"], "{odd}");
+        }
+        // with no hosts file at all a host key is just ignored
+        let bare_dir = TempDir::new("host-page-bare");
+        let bare = site(&bare_dir, &[]);
+        let (st, _, body) = send_raw(
+            &bare,
+            "GET",
+            "/?host=alex",
+            "203.0.113.130",
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!((st, body), (StatusCode::OK, ordinary));
+    }
+
+    #[tokio::test]
+    async fn the_host_card_is_public_has_no_email_and_knows_only_the_listed_keys() {
+        let dir = TempDir::new("host-card");
+        let router = host_site(&dir);
+        let ask = async |key: &str| {
+            send_raw(
+                &router,
+                "GET",
+                &format!("/api/hosts/{key}"),
+                "203.0.113.132",
+                &[],
+                Body::empty(),
+            )
+            .await
+        };
+        let (st, h, text) = ask("alex").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({
+                "key": "alex",
+                "name": "Alex Example",
+                "title": "Growth lead",
+                "intro": "Happy to talk it through.",
+                "photo_url": "https://book.example.com/photos/alex.jpg"
+            })
+        );
+        assert_eq!(h["cache-control"], "no-store");
+        assert!(!text.contains("alex@example.com") && !text.contains("email"));
+        // what is not given is null, so a caller can rely on all five names being there
+        let (_, _, text) = ask("sam").await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"key": "sam", "name": "Sam Sample", "title": null, "intro": null, "photo_url": null})
+        );
+        for unknown in ["nobody", "Alex", "alex%20", "..%2f..%2fetc", "%00"] {
+            assert_eq!(ask(unknown).await.0, StatusCode::NOT_FOUND, "{unknown}");
+        }
+        // with no hosts file the address is a 404 too
+        let bare_dir = TempDir::new("host-card-bare");
+        let bare = site(&bare_dir, &[]);
+        let (st, ..) = send_raw(
+            &bare,
+            "GET",
+            "/api/hosts/alex",
+            "203.0.113.132",
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        // reads are limited like the others
+        let mut last = StatusCode::OK;
+        for _ in 0..HOST_READS_PER_MINUTE + 1 {
+            last = ask("alex").await.0;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn photos_are_served_by_their_plain_name_and_nothing_else_is() {
+        let dir = TempDir::new("photos");
+        let router = host_site(&dir);
+        let photos = dir.path().join("photos");
+        std::fs::write(photos.join("a-1.png"), b"png-bytes").unwrap();
+        std::fs::write(photos.join("b.webp"), b"webp-bytes").unwrap();
+        std::fs::write(photos.join("c.jpeg"), b"jpeg-bytes").unwrap();
+        // things that must never come out: a file beside the folder, other kinds of file, odd names
+        std::fs::write(dir.path().join("secret.jpg"), b"TOP-SECRET").unwrap();
+        std::fs::write(photos.join("notes.txt"), b"TOP-SECRET").unwrap();
+        std::fs::write(photos.join("Upper.jpg"), b"TOP-SECRET").unwrap();
+        std::fs::write(photos.join("two.dots.jpg"), b"TOP-SECRET").unwrap();
+        std::fs::create_dir(photos.join("folder.jpg")).unwrap();
+        let big = std::fs::File::create(photos.join("big.jpg")).unwrap();
+        big.set_len(hosts::MAX_PHOTO_BYTES + 1).unwrap();
+        drop(big);
+        let fine = std::fs::File::create(photos.join("edge.jpg")).unwrap();
+        fine.set_len(hosts::MAX_PHOTO_BYTES).unwrap();
+        drop(fine);
+        let get = async |path: &str| {
+            send_raw(&router, "GET", path, "203.0.113.133", &[], Body::empty()).await
+        };
+        for (name, kind, body) in [
+            ("alex.jpg", "image/jpeg", "alex-photo-bytes"),
+            ("a-1.png", "image/png", "png-bytes"),
+            ("b.webp", "image/webp", "webp-bytes"),
+            ("c.jpeg", "image/jpeg", "jpeg-bytes"),
+        ] {
+            let (st, h, text) = get(&format!("/photos/{name}")).await;
+            assert_eq!(st, StatusCode::OK, "{name}");
+            assert_eq!(h["content-type"], kind, "{name}");
+            assert_eq!(h["cache-control"], "public, max-age=86400", "{name}");
+            assert_eq!(h["x-content-type-options"], "nosniff");
+            assert_eq!(text, body, "{name}");
+        }
+        // the biggest allowed photo is read whole, one byte more is not read at all
+        assert_eq!(
+            read_photo(photos.clone(), "edge.jpg".into()).map(|b| b.len() as u64),
+            Some(hosts::MAX_PHOTO_BYTES)
+        );
+        assert!(read_photo(photos.clone(), "big.jpg".into()).is_none());
+        for refused in [
+            "/photos/big.jpg",
+            "/photos/folder.jpg",
+            "/photos/missing.jpg",
+            "/photos/notes.txt",
+            "/photos/Upper.jpg",
+            "/photos/ALEX.JPG",
+            "/photos/two.dots.jpg",
+            "/photos/alex.jpg.exe",
+            "/photos/",
+            "/photos",
+            "/photos/..%2fsecret.jpg",
+            "/photos/..%2Fsecret.jpg",
+            "/photos/%2e%2e%2fsecret.jpg",
+            "/photos/%2e%2e/secret.jpg",
+            "/photos/../secret.jpg",
+            "/photos/..%5csecret.jpg",
+            "/photos/photos%2falex.jpg",
+            "/photos/alex.jpg%00.png",
+            "/photos/alex.jpg/",
+        ] {
+            let (st, h, text) = get(refused).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{refused}");
+            assert!(!text.contains("TOP-SECRET"), "{refused}");
+            assert!(!h.contains_key("access-control-allow-origin"));
+        }
+        // only a GET; and with no PHOTOS_DIR set there is nothing to serve
+        let (st, ..) = send_raw(
+            &router,
+            "POST",
+            "/photos/alex.jpg",
+            "203.0.113.133",
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        let bare_dir = TempDir::new("photos-bare");
+        std::fs::create_dir_all(bare_dir.path().join("photos")).unwrap();
+        std::fs::write(bare_dir.path().join("photos").join("alex.jpg"), b"x").unwrap();
+        let bare = site(&bare_dir, &[]);
+        let (st, ..) = send_raw(
+            &bare,
+            "GET",
+            "/photos/alex.jpg",
+            "203.0.113.133",
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_booking_from_a_hosts_link_keeps_the_host_and_any_other_key_is_left_out() {
+        let dir = TempDir::new("host-book");
+        let router = host_site(&dir);
+        let all = open_starts(&router).await;
+        let cases = [
+            ("a listed key", Some(json!("alex"))),
+            ("an unlisted key", Some(json!("nobody"))),
+            ("a number", Some(json!(5))),
+            ("another case", Some(json!("ALEX"))),
+            ("a list", Some(json!(["alex"]))),
+            ("no key", None),
+        ];
+        for (i, (what, host)) in cases.iter().enumerate() {
+            let mut body = json!({"start": all[i], "name": "Ada", "email": format!("ada{i}@example.com"),
+                                  "mode": "video", "zone": "UTC"});
+            if let Some(h) = host {
+                body["host"] = h.clone();
+            }
+            let from = format!("203.0.113.{}", 140 + i);
+            let (st, _, answer) = send(&router, "POST", "/api/book", &from, &[], body).await;
+            // a key that does not fit never refuses a booking
+            assert_eq!(st, StatusCode::OK, "{what}: {answer}");
+            let how = answer["how"].as_str().unwrap();
+            // the visitor is told who the call is with: the host they chose, else the site's own name
+            let who = if i == 0 {
+                "Alex Example"
+            } else {
+                "My business"
+            };
+            assert!(how.starts_with(who), "{what}: {how}");
+        }
+        let (st, text) = poll(&router, "?since=0").await;
+        assert_eq!(st, StatusCode::OK);
+        let listed = rows(&text);
+        assert_eq!(listed.len(), cases.len());
+        assert_eq!(
+            listed.iter().map(|r| r["host"].clone()).collect::<Vec<_>>(),
+            [
+                json!("alex"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null
+            ]
+        );
+        // it is stored with the booking, and only the key is
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        assert_eq!(saved.matches("\"host\":\"alex\"").count(), 1, "{saved}");
+        assert!(!saved.contains("nobody") && !saved.contains("Alex Example"));
+        // a cancelled call still says whose it was
+        let token = serde_json::from_str::<Value>(&saved).unwrap()[0]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let seen = listed.last().unwrap()["updated_at"].as_i64().unwrap();
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/cancel",
+            "203.0.113.150",
+            &[],
+            json!({"token": token, "confirm": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, text) = poll(&router, &format!("?since={seen}")).await;
+        let changed = rows(&text);
+        assert_eq!(changed.len(), 1, "{text}");
+        assert_eq!(
+            (&changed[0]["state"], &changed[0]["host"]),
+            (&json!("canceled"), &json!("alex"))
+        );
+        assert!(!text.contains("ada0@example.com") && !text.contains("Alex Example"));
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        assert_eq!(saved.matches("\"host\":\"alex\"").count(), 1);
     }
 }

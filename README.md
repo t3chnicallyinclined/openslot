@@ -4,6 +4,10 @@ openslot is a "pick a time" booking page that you host yourself. A visitor picks
 
 ![The booking page](docs/screenshot.png)
 
+It works on a phone as well, and a link can name a person, so the page shows who the call is with (see "A page for each person"):
+
+<img src="docs/screenshot-mobile.png" width="270" alt="The booking page on a phone, with a person's photo, name and a line from them above the calendar">
+
 ## Run it in one minute
 
 You need [Docker](https://docs.docker.com/get-docker/). Then:
@@ -180,7 +184,7 @@ SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
 
 It must start with `https://hooks.slack.com/`, or openslot refuses to start and says so. The address is a secret: anyone who has it can post to your channel. It is never written to the log, and neither is anything Slack answers beyond the status code.
 
-A message says what happened, the visitor's name and email, the start time in your time zone, whether it is a video or phone call, the video link if there is one, and the reference (`Ref:`, see below) if there is one. It does not include the phone number or the note. What the visitor typed has `&`, `<` and `>` written out, so a name cannot turn into a Slack link or a mention.
+A message says what happened, the visitor's name and email, the start time in your time zone, whether it is a video or phone call, who the call is with (`Host:`, see "A page for each person") if it was booked from a person's link, the video link if there is one, and the reference (`Ref:`, see below) if there is one. It does not include the phone number or the note. What the visitor typed has `&`, `<` and `>` written out, so a name cannot turn into a Slack link or a mention.
 
 The message is sent after the visitor has their answer, so Slack being slow or down never holds a booking up. It is tried at most twice, with 10 seconds for each try. If both fail, the booking stands and one line with the status goes in the log.
 
@@ -193,6 +197,35 @@ https://book.example.com/?ref=spring-mailing-42
 ```
 
 The page passes it on with the booking. It may be 1 to 200 letters, digits, and the characters `. _ : ~ -`; anything else is ignored without a word, and the booking is made as usual. The visitor never sees it: it is not on the page, and not in any email to them. It is kept with the booking (and with its cancellation) and appears in the Slack notice and in the bookings API below.
+
+## A page for each person
+
+If more than one person takes calls, give each of them their own link. Make a small JSON file with one entry for each person, and point `HOSTS_FILE` at it:
+
+```json
+[
+  {"key": "alex", "name": "Alex Example", "title": "Growth lead",
+   "intro": "Happy to talk it through.", "photo": "alex.jpg", "email": "alex@example.com"},
+  {"key": "sam", "name": "Sam Sample"}
+]
+```
+
+```sh
+HOSTS_FILE=/data/hosts.json
+PHOTOS_DIR=/data/photos
+```
+
+Then `https://book.example.com/?host=alex` shows Alex's round photo, "Book a call with Alex Example", their title and their line above the calendar. The browser tab and the preview of the link in a chat say the same. A reference works alongside it: `?host=alex&ref=spring-mailing-42`.
+
+- **key** is the part after `?host=`: 1 to 40 characters, only `a-z`, `0-9` and `-`, and different for each person. **name** is the only other thing you must give.
+- **name** and **title** are up to 80 characters and **intro** up to 280, each on one line. Anything you leave out is simply not shown. With no photo the page shows the person's initials in a circle.
+- **photo** is the name of a file inside `PHOTOS_DIR`: letters `a-z`, digits and `-`, then `.jpg`, `.jpeg`, `.png` or `.webp`, no bigger than 2 MB. openslot serves those files, and only those, at `/photos/<file>`, for a day at a time. There is no listing of the folder.
+- **email** is the person's own address. It is never shown on the page or in the API. With Google Calendar on, it is added as a guest to the event, so the call is on their calendar too (see "Who sees what").
+- The file is read when openslot starts, so restart it after a change. A mistake stops the start with a message that names the entry, such as `HOSTS_FILE: host 2 ("sam"): name is missing`. Other fields in an entry are ignored.
+
+A link with no `host`, or with a key that is not in the file, shows the ordinary page, in the name of `HOST_NAME`. A booking made from a person's link remembers who it was for. The page, the confirmation and reminder emails and the Google event then say "with Alex Example" instead of `HOST_NAME`, the Slack notice has a `Host:` line, and the bookings API gives the key. Your own email about the booking is about the visitor and does not change. Every call still lands on the one calendar you set up: this is a different face on the same page, not a team calendar.
+
+`GET /api/hosts/<key>` gives the same card to a page of your own (see "The API").
 
 ## Read bookings from another program
 
@@ -278,6 +311,8 @@ Every setting is an environment variable. A bad value stops the program at start
 | `CALDAV_URL`, `CALDAV_USER`, `CALDAV_PASSWORD` | none | Turn on your own CalDAV calendar. All three or none, and not together with Google. `CALDAV_URL` is the `https://` address of one calendar. |
 | `SLACK_WEBHOOK_URL` | none | Posts a notice to Slack for each booking and cancellation. Must start with `https://hooks.slack.com/`. A secret. |
 | `API_TOKEN` | none | Turns on `GET /api/bookings` for a program that polls. At least 32 characters, no spaces. A secret. Unset, the address answers `404`. |
+| `HOSTS_FILE` | none | A JSON file of the people a link can name with `?host=<key>`. Read at start. See "A page for each person". |
+| `PHOTOS_DIR` | none | A folder whose `.jpg`, `.jpeg`, `.png` and `.webp` files (2 MB at most, lower-case names) are served at `/photos/<file>`. A host's `photo` must be in it. |
 | `ACCENT_COLOR` | `#2563eb` | Button and highlight colour. |
 | `LOGO_URL` | none | An `https://` image shown at the top of the page. Visitors' browsers load it from that site. |
 | `HIDE_CREDIT` | `false` | `true` leaves the small "openslot" link off the page. |
@@ -302,6 +337,15 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
 
 `email` is `false` when SMTP is not set up.
 
+**`GET /api/hosts/<key>`** returns the card of one person from `HOSTS_FILE`, for a page of your own. It is public, and never has the person's email address:
+
+```json
+{"key":"alex","name":"Alex Example","title":"Growth lead","intro":"Happy to talk it through.",
+ "photo_url":"https://book.example.com/photos/alex.jpg"}
+```
+
+All five names are always there; `title`, `intro` and `photo_url` are `null` when the person has none. `photo_url` starts with `PUBLIC_URL`. A key that is not in the file answers `404`. The photo itself is `GET /photos/<file>`: an image with `Cache-Control: public, max-age=86400`, and `404` for anything else.
+
 **`GET /api/slots`** returns the open times, grouped by day in the host's zone:
 
 ```json
@@ -318,7 +362,7 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
  "mode":"phone","phone":"+1 555 010 0199","note":"Optional text","zone":"Europe/Paris","website":""}
 ```
 
-`mode` is `video` or `phone` (optional if only one is on). `phone` is needed for phone calls. `zone` is the visitor's IANA time zone, used to write times in their email (a missing or unknown zone falls back to the host's). `website` is a honeypot and must stay empty. `ref` is optional: a reference of 1 to 200 characters from letters, digits and `. _ : ~ -`; any other value is ignored, not an error. Answers: `200` with `{"ok":true,"message":"Booked.","when":"...","how":"...","email":true}`, `400` with a message naming the field, `409` if the time is no longer free (or that address already has an upcoming call), `429` when rate limited, and `503` if the booking could not be saved or nobody could be told about it (then nothing is booked and the time stays open).
+`mode` is `video` or `phone` (optional if only one is on). `phone` is needed for phone calls. `zone` is the visitor's IANA time zone, used to write times in their email (a missing or unknown zone falls back to the host's). `website` is a honeypot and must stay empty. `ref` is optional: a reference of 1 to 200 characters from letters, digits and `. _ : ~ -`; any other value is ignored, not an error. `host` is optional too: the key of a person in `HOSTS_FILE`; a key that is not in the file, or any other kind of value, is ignored, not an error. Answers: `200` with `{"ok":true,"message":"Booked.","when":"...","how":"...","email":true}`, `400` with a message naming the field, `409` if the time is no longer free (or that address already has an upcoming call), `429` when rate limited, and `503` if the booking could not be saved or nobody could be told about it (then nothing is booked and the time stays open).
 
 **`POST /api/cancel`** with `{"token":"..."}` returns which call the token is for and changes nothing. With `{"token":"...","confirm":true}` it cancels the call. The token is the one in the cancel link (`/?cancel=<token>`). Answers `200`, `404` if no upcoming call matches, or `503` if the change could not be saved (then the call is still booked).
 
@@ -326,13 +370,13 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
 
 ```json
 {"bookings":[
-  {"id":"9f2c1d0e5a7b4c3d8e6f0a1b2c3d4e5f","ref":"spring-mailing-42","starts_at":1796050800,
+  {"id":"9f2c1d0e5a7b4c3d8e6f0a1b2c3d4e5f","ref":"spring-mailing-42","host":"alex","starts_at":1796050800,
    "ends_at":1796052600,"state":"booked","updated_at":1795900000},
-  {"id":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","ref":null,"starts_at":1796137200,
+  {"id":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","ref":null,"host":null,"starts_at":1796137200,
    "ends_at":1796139000,"state":"canceled","updated_at":1795900123}]}
 ```
 
-- `id` names the booking for good: the same id comes back when it is cancelled. It is not the cancel token. `ref` is the reference it was booked with, or `null`.
+- `id` names the booking for good: the same id comes back when it is cancelled. It is not the cancel token. `ref` is the reference it was booked with, or `null`. `host` is the key of the person whose link it was booked from (`?host=`), or `null`; a cancelled call keeps it.
 - `starts_at` and `ends_at` are Unix seconds. `state` is `booked` or `canceled`. `updated_at` is when it last changed (booked, or cancelled). Each change has a stamp of its own, so asking again with `since` set to the largest `updated_at` you have seen gives you everything newer, once.
 - Oldest change first, at most 500 in one answer. If there are more, the answer also has `"more":true`: ask again from the last `updated_at`. A call being booked is listed when it is finished, not before. `since` left out means 0.
 - No names, email addresses, phone numbers or notes are in it.
@@ -340,7 +384,7 @@ The page uses this API, and you can use it to build your own. Times are RFC 3339
 
 **`GET /healthz`** returns `ok`.
 
-Limits: 6 booking attempts per address per hour (an IPv6 address counts as its /64), 60 slot reads per minute, 20 cancel requests per ten minutes, 120 bookings API reads per minute, and `MAX_BOOKINGS_PER_HOUR` (default 20) new bookings per hour in total, which answers `429` for everyone once it is reached. A request must send its headers within 10 seconds and its body within 10 seconds, and no request may take longer than 90 seconds. Every `/api` answer carries `Cache-Control: no-store`. The page's own files carry an `ETag`, so a browser that already has them is answered `304` with no body.
+Limits: 6 booking attempts per address per hour (an IPv6 address counts as its /64), 60 slot reads and 60 host card reads per minute, 20 cancel requests per ten minutes, 120 bookings API reads per minute, and `MAX_BOOKINGS_PER_HOUR` (default 20) new bookings per hour in total, which answers `429` for everyone once it is reached. A request must send its headers within 10 seconds and its body within 10 seconds, and no request may take longer than 90 seconds. Every `/api` answer carries `Cache-Control: no-store`. The page's own files carry an `ETag`, so a browser that already has them is answered `304` with no body.
 
 ## What it stores
 
@@ -354,18 +398,18 @@ One JSON file (`BOOK_FILE`), rewritten whole each time it changes (a new file is
 - The start time, the visitor's name and email, and the secret cancel token.
 - A few small extras so later emails are right: the visitor's time zone name, whether the call is by phone, the video link, a "reminder sent" flag, a "still being booked" flag that is there only for the few seconds until the emails are out, and the ids of the calendar event or emailed invite (so a cancel can remove them).
 - Only if there is neither email nor a calendar, the phone number and note too, because otherwise nobody could read them.
-- For the bookings API: an id, the reference from the page address if there was one, and the time of the last change.
+- For the bookings API: an id, the reference and the host key from the page address if there were any, and the time of the last change.
 
-When a call is cancelled, the visitor's name, email, phone number, note, video link and cancel token are removed from the file at once. What stays is a small marker (the time, the id, the reference, and that it was cancelled) so the bookings API can report the cancellation. A call that has finished, cancelled or not, is removed within a minute of being more than seven days past (the server checks once a minute and rewrites the file when it removes something). Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log, nor is the Slack address or the API token, and neither is the text of any mail server or Google error (only a status code or error class). See [SECURITY.md](SECURITY.md).
+When a call is cancelled, the visitor's name, email, phone number, note, video link and cancel token are removed from the file at once. What stays is a small marker (the time, the id, the reference, the host key, and that it was cancelled) so the bookings API can report the cancellation. A call that has finished, cancelled or not, is removed within a minute of being more than seven days past (the server checks once a minute and rewrites the file when it removes something). Nothing else is stored: no passwords, no payment details, no analytics, no cookies. Names, emails, notes and tokens are never written to the log, nor is the Slack address or the API token, and neither is the text of any mail server or Google error (only a status code or error class). See [SECURITY.md](SECURITY.md).
 
 ### Who sees what, and what leaves your server
 
 - **Your address.** The visitor sees your `MAIL_TO` address: it is the Reply-To on their emails and the organiser on the calendar invite. With Google on, they also see the address of the Google account that owns the calendar, as the organiser of the Google invite. Use an address you are happy to show.
-- **Google.** With Google on, the visitor's email address is sent to Google as a guest of the event, and Google sends them its own invite. The event title, time and the cancel link go with it. The visitor's name, phone number and note are not sent.
+- **Google.** With Google on, the visitor's email address is sent to Google as a guest of the event, and Google sends them its own invite. The event title, time and the cancel link go with it. The visitor's name, phone number and note are not sent. If the booking came from a person's link and that person has an `email` in `HOSTS_FILE`, that address goes to Google as a second guest of the same event, and the event is titled with their name.
 - **Your own calendar.** With CalDAV on, the event on your calendar holds the visitor's name, email address, phone number, note and the cancel link, the same details as your email about the booking. They go to the server in `CALDAV_URL` and nowhere else.
 - **Your logo.** If you set `LOGO_URL`, the visitor's browser loads that image from the other site, which then sees their address and the page address. Leave it empty to load nothing from other origins. (The page's content security policy allows exactly that one origin for images.)
 - **Email.** Mail goes through the SMTP server you configure, so that provider sees it.
-- **Slack.** With `SLACK_WEBHOOK_URL` set, the visitor's name and email address, the time, the kind of call, the video link and the reference go to Slack in the notice. Not the phone number or the note.
+- **Slack.** With `SLACK_WEBHOOK_URL` set, the visitor's name and email address, the time, the kind of call, the video link, the reference and the name of the person whose link it was go to Slack in the notice. Not the phone number or the note.
 
 A file that exists but cannot be read stops the program at start, so a damaged file is never silently replaced by an empty one.
 
@@ -378,7 +422,7 @@ A file that exists but cannot be read stops the program at start, so a damaged f
 
 ## What it doesn't do
 
-- One host and one kind of call. No team calendars, no round-robin, no several event types.
+- One calendar and one kind of call. A link can name a person, but every call lands on the same calendar: no team calendars, no round-robin, no several event types.
 - No payments.
 - No accounts or login for visitors.
 - It checks your busy times on one calendar: Google Calendar or one CalDAV calendar. Other calendars are not read.
