@@ -124,6 +124,44 @@ pub struct Config {
     pub frame_ancestors: String,
     pub cors: Vec<String>,
     pub reminder_hours: i64,
+    /// `SLACK_WEBHOOK_URL`: where to post a notice of each booking and cancellation. A secret.
+    pub slack_webhook: Option<String>,
+    /// `API_TOKEN`: the secret a polling client sends to read `/api/bookings`. A secret. Unset, the
+    /// route does not exist.
+    pub api_token: Option<String>,
+}
+
+/// The Slack incoming webhook address: `https://hooks.slack.com/...`. The address is a secret, so no
+/// error here repeats it.
+fn parse_slack_webhook(v: &str) -> Result<String, String> {
+    let bad = || "must be the https://hooks.slack.com/... address Slack gave you".to_owned();
+    if !v.starts_with("https://hooks.slack.com/")
+        || v.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(bad());
+    }
+    let u = reqwest::Url::parse(v).map_err(|_| bad())?;
+    if u.scheme() != "https"
+        || u.host_str() != Some("hooks.slack.com")
+        || u.port().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.path().len() < 2
+    {
+        return Err(bad());
+    }
+    Ok(v.to_owned())
+}
+
+/// The bookings API token: long enough to be a secret, and plain enough to travel in a header.
+fn parse_api_token(v: &str) -> Result<String, String> {
+    if v.chars().count() < 32 {
+        return Err("too short, use at least 32 characters (a long random value)".to_owned());
+    }
+    if v.chars().any(|c| !c.is_ascii_graphic()) {
+        return Err("use only visible letters, digits and symbols, with no spaces".to_owned());
+    }
+    Ok(v.to_owned())
 }
 
 /// A network such as `10.0.0.0/8` or `fd00::/8`; a bare address is a network of one.
@@ -575,6 +613,12 @@ impl Config {
             parse_cors(&get(l, "CORS_ORIGINS").unwrap_or_default()),
         )?;
         let reminder_hours = int(l, "REMINDER_HOURS", 24, 0, 24 * 7)?;
+        let slack_webhook = get(l, "SLACK_WEBHOOK_URL")
+            .map(|v| named("SLACK_WEBHOOK_URL", parse_slack_webhook(&v)))
+            .transpose()?;
+        let api_token = get(l, "API_TOKEN")
+            .map(|v| named("API_TOKEN", parse_api_token(&v)))
+            .transpose()?;
 
         Ok(Config {
             business,
@@ -602,6 +646,8 @@ impl Config {
             frame_ancestors,
             cors,
             reminder_hours,
+            slack_webhook,
+            api_token,
         })
     }
 
@@ -995,6 +1041,62 @@ mod tests {
         );
         assert!(parse_cors("https://a.example/path").is_err());
         assert!(parse_cors("a.example").is_err());
+    }
+
+    #[test]
+    fn the_slack_webhook_is_slacks_and_never_repeated_in_an_error() {
+        let good = "https://hooks.slack.com/services/T000/B000/not-a-real-secret";
+        assert_eq!(
+            cfg(&[("SLACK_WEBHOOK_URL", good)])
+                .unwrap()
+                .slack_webhook
+                .as_deref(),
+            Some(good)
+        );
+        assert!(cfg(&[]).unwrap().slack_webhook.is_none());
+        assert!(
+            cfg(&[("SLACK_WEBHOOK_URL", "  ")])
+                .unwrap()
+                .slack_webhook
+                .is_none()
+        );
+        for bad in [
+            "http://hooks.slack.com/services/T000/B000/not-a-real-secret",
+            "https://hooks.example.com/services/T000/B000/not-a-real-secret",
+            "https://hooks.slack.com.example.com/services/T000/B000/not-a-real-secret",
+            "https://hooks.slack.com@example.com/services/T000/B000/not-a-real-secret",
+            "https://hooks.slack.com/",
+            "https://hooks.slack.com/services/a b",
+            "not-a-web-address-with-a-not-a-real-secret",
+        ] {
+            let e = err(&[("SLACK_WEBHOOK_URL", bad)]);
+            assert!(e.starts_with("SLACK_WEBHOOK_URL: "), "{e}");
+            assert!(
+                !e.contains("not-a-real-secret"),
+                "the error repeats the secret: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_api_token_is_long_and_plain_and_never_repeated_in_an_error() {
+        let good = "a-made-up-token-that-is-32-chars-long!";
+        assert!(good.len() >= 32);
+        assert_eq!(
+            cfg(&[("API_TOKEN", good)]).unwrap().api_token.as_deref(),
+            Some(good)
+        );
+        assert!(cfg(&[]).unwrap().api_token.is_none());
+        let short = "a-made-up-short-token";
+        let e = err(&[("API_TOKEN", short)]);
+        assert!(e.starts_with("API_TOKEN: too short"), "{e}");
+        assert!(!e.contains(short), "{e}");
+        // exactly 31 characters is still too short, 32 is enough
+        assert!(cfg(&[("API_TOKEN", &"x".repeat(31))]).is_err());
+        assert!(cfg(&[("API_TOKEN", &"x".repeat(32))]).is_ok());
+        let spaced = format!("{} {}", "x".repeat(20), "y".repeat(20));
+        let e = err(&[("API_TOKEN", &spaced)]);
+        assert!(e.starts_with("API_TOKEN: "), "{e}");
     }
 }
 

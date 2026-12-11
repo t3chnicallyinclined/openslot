@@ -26,6 +26,17 @@ pub struct Request {
     pub zone: String,
     /// Honeypot.
     pub website: String,
+    /// The reference the page address carried (`?ref=`), if it had a plausible one. Any JSON is read,
+    /// so a wrong kind of value is left out instead of refusing the booking.
+    #[serde(rename = "ref")]
+    pub reference: serde_json::Value,
+}
+
+/// A reference as the page may pass it on: 1 to 200 of letters, digits and `. _ : ~ -`.
+pub fn valid_reference(s: &str) -> bool {
+    (1..=200).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'~' | b'-'))
 }
 
 #[derive(Debug)]
@@ -48,6 +59,8 @@ pub struct Booking {
     pub invited: bool,
     /// The call is on the owner's own (CalDAV) calendar, so their email needs no invite attached.
     pub on_calendar: bool,
+    /// The visitor's `?ref=`, when it was valid. Never shown to the visitor or put in anything sent to them.
+    pub reference: Option<String>,
 }
 
 /// Plausible, not RFC-complete: one `@`, a non-empty local part, a dotted domain, no spaces.
@@ -145,6 +158,12 @@ impl Request {
             host_meet: String::new(),
             invited: false,
             on_calendar: false,
+            // a reference that does not fit is left out, not an error: the booking goes ahead without it
+            reference: self
+                .reference
+                .as_str()
+                .filter(|r| valid_reference(r))
+                .map(str::to_owned),
         })
     }
 }
@@ -512,6 +531,7 @@ pub fn unfinished_body(cfg: &Config, b: &Booked, cancel: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::{booked, config as cfg};
+    use serde_json::json;
 
     fn base() -> Request {
         Request {
@@ -524,6 +544,62 @@ mod tests {
     }
 
     const CANCEL: &str = "https://x.example/?cancel=t";
+
+    #[test]
+    fn a_reference_is_kept_only_when_it_fits_and_is_otherwise_ignored() {
+        let long_enough = "x".repeat(200);
+        for good in [
+            "a",
+            "A1._:~-",
+            "campaign:42",
+            "x-y_z.9~k",
+            long_enough.as_str(),
+        ] {
+            assert!(valid_reference(good), "{good}");
+        }
+        let too_long = "x".repeat(201);
+        for bad in [
+            "",
+            "has space",
+            "semi;colon",
+            "slash/",
+            "caf\u{e9}",
+            "line\n",
+            "<b>",
+            "a=b",
+            "a,b",
+            "a&b",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_reference(bad), "{bad:?}");
+        }
+        let c = cfg(&[]);
+        let with = |reference: serde_json::Value| {
+            Request {
+                reference,
+                ..base()
+            }
+            .validate(&c)
+            .unwrap()
+            .reference
+        };
+        assert_eq!(with(json!("abc-1")).as_deref(), Some("abc-1"));
+        // the booking goes ahead without it, whatever was sent
+        for ignored in [
+            json!("bad ref"),
+            json!(""),
+            json!(7),
+            json!(["a"]),
+            json!(null),
+            json!("x".repeat(201)),
+        ] {
+            assert_eq!(with(ignored.clone()), None, "{ignored}");
+        }
+        // and a request that does not mention it at all is fine
+        assert_eq!(base().validate(&c).unwrap().reference, None);
+        let parsed: Request = serde_json::from_str(r#"{"ref":"from-json"}"#).unwrap();
+        assert_eq!(parsed.reference, json!("from-json"));
+    }
 
     #[test]
     fn emails() {

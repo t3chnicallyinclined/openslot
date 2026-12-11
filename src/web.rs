@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,6 +28,7 @@ use crate::limiter::Limiter;
 use crate::mail::Mailer;
 use crate::notify;
 use crate::schedule::Day;
+use crate::slack::Slack;
 use crate::store::{self, Booked, Taken};
 
 /// Stands for "everyone" in the site-wide booking ceiling.
@@ -38,6 +39,8 @@ const BOOKINGS_PER_HOUR: usize = 6;
 const SLOT_READS_PER_MINUTE: usize = 60;
 /// Cancel link opens and confirmations per address per ten minutes.
 const CANCELS_PER_TEN_MINUTES: usize = 20;
+/// Bookings API reads per address per minute: a poller asks every few seconds at the most.
+const API_READS_PER_MINUTE: usize = 120;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -90,11 +93,14 @@ pub struct App {
     pub google: Option<Google>,
     pub caldav: Option<CalDav>,
     pub store: Taken,
+    /// Where each booking and cancellation is also announced, when `SLACK_WEBHOOK_URL` is set.
+    pub slack: Option<Slack>,
     /// Bookings and cancellations in progress: they finish even if their request goes away.
     pub jobs: Jobs,
     book_limiter: Limiter,
     slots_limiter: Limiter,
     cancel_limiter: Limiter,
+    api_limiter: Limiter,
     /// New bookings per hour across all visitors (`MAX_BOOKINGS_PER_HOUR`).
     site_limiter: Limiter,
     pub limits: Limits,
@@ -123,6 +129,7 @@ impl App {
         limits: Limits,
     ) -> Result<Shared, String> {
         let headers = http::security_headers(&cfg)?;
+        let slack = cfg.slack_webhook.as_deref().map(Slack::new).transpose()?;
         let css = format!(
             ":root{{--accent:{};--accent-ink:{}}}\n{APP_CSS}",
             cfg.accent,
@@ -137,10 +144,12 @@ impl App {
             google,
             caldav,
             store,
+            slack,
             jobs: Jobs::new(),
             book_limiter: Limiter::new(BOOKINGS_PER_HOUR, hour),
             slots_limiter: Limiter::new(SLOT_READS_PER_MINUTE, Duration::from_secs(60)),
             cancel_limiter: Limiter::new(CANCELS_PER_TEN_MINUTES, Duration::from_secs(600)),
+            api_limiter: Limiter::new(API_READS_PER_MINUTE, Duration::from_secs(60)),
             index: Asset::new(
                 "text/html; charset=utf-8",
                 Bytes::from_static(INDEX_HTML.as_bytes()),
@@ -185,6 +194,7 @@ impl App {
             &self.book_limiter,
             &self.slots_limiter,
             &self.cancel_limiter,
+            &self.api_limiter,
         ] {
             l.prune();
         }
@@ -210,6 +220,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/slots", get(slots_handler))
         .route("/api/book", post(book_handler))
         .route("/api/cancel", post(cancel_handler))
+        .route("/api/bookings", get(bookings_handler))
         .route("/healthz", get(|| async { "ok" }))
         .layer(tower::limit::ConcurrencyLimitLayer::new(
             app.limits.in_flight,
@@ -388,6 +399,8 @@ async fn book(app: Shared, mut b: Booking) -> Response {
         note: if keep { b.note.clone() } else { String::new() },
         // until the emails are out; with nobody to tell there is nothing to finish
         pending: !keep,
+        reference: b.reference.clone(),
+        ..Booked::default()
     };
     // The slot is decided and written in one step, one booking at a time, so two visitors cannot take
     // the same slot. Only a booking that is safely in the file goes any further.
@@ -448,6 +461,93 @@ async fn book(app: Shared, mut b: Booking) -> Response {
         "email": email,
     }))
     .into_response()
+}
+
+/// The secret in an `Authorization: Bearer <secret>` header.
+fn bearer(header: &str) -> Option<&str> {
+    let (scheme, secret) = header.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(secret.trim())
+}
+
+/// Compares two secrets in time that does not depend on where they differ (or on their lengths: it is
+/// their digests that are compared).
+fn same_secret(a: &str, b: &str) -> bool {
+    let (a, b) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+/// The `since` of `/api/bookings` (0 when it is left out); `None` if it is not a whole number.
+fn since_of(query: Option<&str>) -> Option<i64> {
+    let Some(query) = query else {
+        return Some(0);
+    };
+    let url = reqwest::Url::parse(&format!("http://openslot.invalid/?{query}")).ok()?;
+    match url.query_pairs().find(|(k, _)| k == "since") {
+        None => Some(0),
+        Some((_, v)) => v.parse().ok(),
+    }
+}
+
+/// One booking as the bookings API tells it. Nothing the visitor typed is in it.
+fn api_row(b: &Booked, minutes: i64) -> serde_json::Value {
+    json!({
+        "id": b.id,
+        "ref": b.reference,
+        "starts_at": b.start,
+        "ends_at": b.start + minutes * 60,
+        "state": if b.canceled { "canceled" } else { "booked" },
+        "updated_at": b.updated_at,
+    })
+}
+
+/// `GET /api/bookings?since=<unix seconds>`, for a client that polls. Off (404) unless `API_TOKEN` is
+/// set; then it needs `Authorization: Bearer <API_TOKEN>`, and anything else is a bare 401.
+async fn bookings_handler(
+    State(app): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let Some(token) = &app.cfg.api_token else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !app.api_limiter.allow(client_ip(&app.cfg, &headers, peer)) {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests. Please wait a moment.",
+        );
+    }
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(bearer);
+    if !given.is_some_and(|g| same_secret(token, g)) {
+        tracing::info!(outcome = "unauthorized", "bookings");
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
+    let Some(since) = since_of(uri.query()) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "since must be a whole number of Unix seconds.",
+        );
+    };
+    let (rows, more) = app.store.changed_since(since, store::API_PAGE);
+    let minutes = app.cfg.minutes;
+    let mut answer =
+        json!({ "bookings": rows.iter().map(|b| api_row(b, minutes)).collect::<Vec<_>>() });
+    if more {
+        answer["more"] = json!(true);
+    }
+    Json(answer).into_response()
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -730,13 +830,12 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let (st, ..) = send(&app, "POST", "/api/cancel", "203.0.113.25", &[], confirm).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(
-            std::fs::read_to_string(dir.file())
-                .unwrap()
-                .matches("\"start\"")
-                .count(),
-            1
-        );
+        // the cancelled call stays as a marker; the second booking is the only live one
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        assert_eq!(saved.matches("\"start\"").count(), 2);
+        assert_eq!(saved.matches("\"canceled\":true").count(), 1);
+        assert_eq!(saved.matches("second@example.com").count(), 1);
+        assert!(!saved.contains("first@example.com"));
     }
 
     #[tokio::test]
@@ -1072,5 +1171,262 @@ mod tests {
             let saved = std::fs::read_to_string(dir.file()).unwrap();
             assert_eq!(saved.matches("\"start\"").count(), 1);
         }
+    }
+
+    const API_TOKEN: &str = "an-example-api-token-of-32-chars!!";
+
+    /// One read of the bookings API with the right token: the status and the text of the answer.
+    async fn poll(api: &Router, query: &str) -> (StatusCode, String) {
+        let auth = format!("Bearer {API_TOKEN}");
+        let (st, _, text) = send_raw(
+            api,
+            "GET",
+            &format!("/api/bookings{query}"),
+            "203.0.113.90",
+            &[("authorization", &auth)],
+            Body::empty(),
+        )
+        .await;
+        (st, text)
+    }
+
+    fn rows(text: &str) -> Vec<Value> {
+        serde_json::from_str::<Value>(text).unwrap()["bookings"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn the_bookings_api_is_off_without_a_token_and_answers_only_the_right_one() {
+        // no API_TOKEN: the route is not there, whatever is sent
+        let dir = TempDir::new("api-off");
+        let off = site(&dir, &[]);
+        let auth = format!("Bearer {API_TOKEN}");
+        let (st, _, body) = send_raw(
+            &off,
+            "GET",
+            "/api/bookings",
+            "203.0.113.91",
+            &[("authorization", &auth)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!((st, body.as_str()), (StatusCode::NOT_FOUND, ""));
+
+        let dir = TempDir::new("api-on");
+        let api = site(&dir, &[("API_TOKEN", API_TOKEN)]);
+        let too_long = format!("Bearer {API_TOKEN}x");
+        let prefix = format!("Bearer {}", &API_TOKEN[..API_TOKEN.len() - 1]);
+        let wrong_scheme = format!("Basic {API_TOKEN}");
+        for (what, header) in [
+            ("no header", None),
+            (
+                "a wrong token",
+                Some("Bearer a-completely-different-token-32-chars"),
+            ),
+            ("the token without a scheme", Some(API_TOKEN)),
+            ("another scheme", Some(wrong_scheme.as_str())),
+            ("the token and one more character", Some(too_long.as_str())),
+            ("all but the last character", Some(prefix.as_str())),
+            ("nothing after Bearer", Some("Bearer ")),
+        ] {
+            let sent: Vec<(&str, &str)> =
+                header.map(|h| ("authorization", h)).into_iter().collect();
+            let (st, h, body) = send_raw(
+                &api,
+                "GET",
+                "/api/bookings?since=0",
+                "203.0.113.92",
+                &sent,
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{what}");
+            assert!(body.is_empty(), "{what}: {body}");
+            assert_eq!(h["www-authenticate"], "Bearer", "{what}");
+            assert_eq!(h["cache-control"], "no-store", "{what}");
+        }
+        // the right token (any case for the scheme) is answered
+        let (st, text) = poll(&api, "?since=0").await;
+        assert_eq!((st, text.as_str()), (StatusCode::OK, r#"{"bookings":[]}"#));
+        let lower = format!("bearer {API_TOKEN}");
+        let (st, ..) = send_raw(
+            &api,
+            "GET",
+            "/api/bookings",
+            "203.0.113.93",
+            &[("authorization", &lower)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        // a bad `since` is a 400 for someone who may ask, and only for them
+        for bad in [
+            "?since=abc",
+            "?since=1.5",
+            "?since=",
+            "?since=99999999999999999999",
+        ] {
+            assert_eq!(poll(&api, bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        // it is limited like the other reads
+        let mut last = StatusCode::OK;
+        for _ in 0..API_READS_PER_MINUTE + 1 {
+            last = poll(&api, "").await.0;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn the_bookings_api_reports_each_call_by_when_it_changed_with_no_visitor_details() {
+        let dir = TempDir::new("api-flow");
+        let api = site(&dir, &[("API_TOKEN", API_TOKEN)]);
+        let all = open_starts(&api).await;
+        let book = |n: usize, name: &str, email: &str, reference: Value| {
+            let mut body = json!({"start": all[n], "name": name, "email": email, "mode": "video", "zone": "UTC"});
+            body["ref"] = reference;
+            body
+        };
+        let ip = |n: u8| format!("203.0.113.{}", 100 + n);
+        let (st, _, answer) = send(
+            &api,
+            "POST",
+            "/api/book",
+            &ip(0),
+            &[],
+            book(0, "Ada Lovelace", "ada@example.com", json!("campaign:42")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert!(
+            !answer.to_string().contains("campaign"),
+            "the visitor is not shown it"
+        );
+
+        let (st, text) = poll(&api, "?since=0").await;
+        assert_eq!(st, StatusCode::OK);
+        for private in ["ada@example.com", "Ada", "Lovelace"] {
+            assert!(!text.contains(private), "{private} is in {text}");
+        }
+        let first = rows(&text);
+        assert_eq!(first.len(), 1);
+        let one = &first[0];
+        let start = chrono::DateTime::parse_from_rfc3339(all[0].as_str())
+            .unwrap()
+            .timestamp();
+        assert_eq!(one["id"].as_str().unwrap().len(), 32);
+        assert_eq!(
+            (
+                &one["ref"],
+                &one["starts_at"],
+                &one["ends_at"],
+                &one["state"]
+            ),
+            (
+                &json!("campaign:42"),
+                &json!(start),
+                &json!(start + 1800),
+                &json!("booked")
+            )
+        );
+        let (id, booked_at) = (one["id"].clone(), one["updated_at"].as_i64().unwrap());
+        assert!(booked_at > 1_700_000_000);
+        let mut keys: Vec<&str> = one
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["ends_at", "id", "ref", "starts_at", "state", "updated_at"]
+        );
+        assert!(
+            serde_json::from_str::<Value>(&text)
+                .unwrap()
+                .get("more")
+                .is_none()
+        );
+
+        // `since` leaves out what the client has already seen
+        assert!(rows(&poll(&api, &format!("?since={booked_at}")).await.1).is_empty());
+        assert_eq!(
+            rows(&poll(&api, &format!("?since={}", booked_at - 1)).await.1).len(),
+            1
+        );
+        assert_eq!(
+            rows(&poll(&api, "").await.1).len(),
+            1,
+            "no since is since 0"
+        );
+
+        // a reference that does not fit is left out and the booking still goes through
+        let refs = [json!("bad ref"), json!(5), json!("x".repeat(201))];
+        for (i, r) in refs.into_iter().enumerate() {
+            let (st, ..) = send(
+                &api,
+                "POST",
+                "/api/book",
+                &ip(i as u8 + 1),
+                &[],
+                book(i + 1, "Bob", &format!("bob{i}@example.com"), r),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{i}");
+        }
+        let listed = rows(&poll(&api, "?since=0").await.1);
+        assert_eq!(listed.len(), 4);
+        assert_eq!(
+            listed.iter().map(|r| r["ref"].clone()).collect::<Vec<_>>(),
+            [json!("campaign:42"), Value::Null, Value::Null, Value::Null]
+        );
+        let stamps: Vec<i64> = listed
+            .iter()
+            .map(|r| r["updated_at"].as_i64().unwrap())
+            .collect();
+        assert!(
+            stamps.windows(2).all(|w| w[0] < w[1]),
+            "oldest first, each change with a stamp of its own: {stamps:?}"
+        );
+
+        // the visitor cancels: the same id comes back as canceled, with its reference, and later
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(saved.contains(r#""ref":"campaign:42""#));
+        let token = serde_json::from_str::<Value>(&saved).unwrap()[0]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let seen = *stamps.last().unwrap();
+        let (st, ..) = send(
+            &api,
+            "POST",
+            "/api/cancel",
+            &ip(9),
+            &[],
+            json!({"token": token, "confirm": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, text) = poll(&api, &format!("?since={seen}")).await;
+        let changed = rows(&text);
+        assert_eq!(changed.len(), 1, "only the cancellation is new: {text}");
+        assert_eq!(
+            (&changed[0]["id"], &changed[0]["state"], &changed[0]["ref"]),
+            (&id, &json!("canceled"), &json!("campaign:42"))
+        );
+        assert_eq!(changed[0]["starts_at"], json!(start));
+        assert!(changed[0]["updated_at"].as_i64().unwrap() > seen);
+        for private in ["ada@example.com", "Lovelace"] {
+            assert!(
+                !text.contains(private)
+                    && !std::fs::read_to_string(dir.file())
+                        .unwrap()
+                        .contains(private)
+            );
+        }
+        // and its time is on offer again
+        assert!(open_starts(&api).await.contains(&all[0]));
     }
 }

@@ -16,6 +16,7 @@ mod mail;
 mod meet;
 mod notify;
 mod schedule;
+mod slack;
 mod store;
 #[cfg(test)]
 mod testutil;
@@ -31,7 +32,7 @@ use store::Taken;
 const USAGE: &str = "openslot: a self-hosted booking page\n\n\
     Usage:\n  openslot               serve the page and API (settings come from environment variables)\n  \
     openslot check         check the settings and print a summary\n  \
-    openslot google-auth   one-time Google sign-in; prints GOOGLE_REFRESH_TOKEN\n  \
+    openslot google-auth   one-time Google sign-in; prints GOOGLE_REFRESH_TOKEN\n                           (--env-file <path> writes the three GOOGLE_ lines to a new file instead)\n  \
     openslot healthcheck   exit 0 if a running server answers /healthz\n  \
     openslot --version\n\nSee .env.example for every setting.";
 
@@ -262,6 +263,22 @@ fn check() -> ExitCode {
                     .unwrap_or_default()
             ),
             None => "off".to_owned(),
+        }
+    );
+    println!(
+        "Slack:         {}",
+        if cfg.slack_webhook.is_some() {
+            "on (a notice for each booking and cancellation)"
+        } else {
+            "off"
+        }
+    );
+    println!(
+        "Bookings API:  {}",
+        if cfg.api_token.is_some() {
+            "on (GET /api/bookings with the API token)"
+        } else {
+            "off"
         }
     );
     println!(

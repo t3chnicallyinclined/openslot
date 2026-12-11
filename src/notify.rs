@@ -12,6 +12,7 @@ use crate::booking::{self, Booking};
 use crate::caldav;
 use crate::gcal;
 use crate::mail::{self, Mailer};
+use crate::slack;
 use crate::store::Booked;
 use crate::web::{App, Shared};
 
@@ -137,13 +138,39 @@ pub async fn confirm(app: &App, b: &mut Booking, token: &str, uid: &str) -> Resu
         ),
         None => tracing::info!(outcome = "booked_no_email", "book"),
     }
-    app.store.update(token, |r| r.pending = false).await;
+    // finished: from now on the booking is there for anyone who asks the bookings API
+    app.store.finish(token, Utc::now().timestamp()).await;
+    tell_slack(
+        app,
+        slack::booked(
+            cfg,
+            &slack::Notice {
+                name: &b.name,
+                email: &b.email,
+                start: b.start,
+                phone_call: b.phone_call,
+                meet: &b.meet,
+                reference: b.reference.as_deref(),
+            },
+        ),
+    );
     Ok(())
 }
 
-/// Gives the slot back (and removes any calendar event) when a booking cannot be completed.
+/// Posts a notice to Slack, if it is on, on a task of its own: the visitor is not kept waiting for it,
+/// and a stop still lets it finish.
+fn tell_slack(app: &App, text: String) {
+    if let Some(slack) = app.slack.clone() {
+        app.jobs.spawn(async move {
+            slack.send(&text).await;
+        });
+    }
+}
+
+/// Gives the slot back (and removes any calendar event) when a booking cannot be completed. Nobody was
+/// told about it, so it leaves no trace.
 async fn undo(app: &App, token: &str, event: &str) {
-    if let Err(e) = app.store.cancel(token, 0).await {
+    if let Err(e) = app.store.release(token).await {
         tracing::error!(error = %e, outcome = "persist_failed", "book");
     }
     if let (Some(g), false) = (&app.google, event.is_empty())
@@ -161,6 +188,20 @@ async fn undo(app: &App, token: &str, event: &str) {
 /// After a call has been taken off the list: removes the calendar event and tells both sides.
 pub async fn cancelled(app: &App, b: &Booked) {
     let cfg = &app.cfg;
+    tell_slack(
+        app,
+        slack::cancelled(
+            cfg,
+            &slack::Notice {
+                name: &b.name,
+                email: &b.email,
+                start: b.at(),
+                phone_call: b.phone_call,
+                meet: &b.meet,
+                reference: b.reference.as_deref(),
+            },
+        ),
+    );
     if let (Some(google), false) = (&app.google, b.event.is_empty())
         && let Err(e) = google.delete(&b.event).await
     {
@@ -268,7 +309,7 @@ async fn tell_unfinished(app: &App, unfinished: Vec<Booked>) {
                 continue;
             }
         }
-        app.store.update(&b.token, |r| r.pending = false).await;
+        app.store.finish(&b.token, Utc::now().timestamp()).await;
     }
 }
 
@@ -801,5 +842,131 @@ mod tests {
         background_tick(&app).await;
         assert!(app.store.starts().is_empty());
         assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), "[]");
+    }
+
+    /// A server that tells a webhook on this machine about each booking and cancellation.
+    fn with_slack(dir: &TempDir, url: &str, extra: &[(&str, &str)]) -> crate::web::Shared {
+        let mut shared = app(dir, extra, None, Limits::default());
+        let slack = crate::slack::Slack::with_pause(url, Duration::from_millis(1)).unwrap();
+        std::sync::Arc::get_mut(&mut shared).unwrap().slack = Some(slack);
+        shared
+    }
+
+    #[tokio::test]
+    async fn slack_is_told_of_a_booking_and_of_its_cancellation() {
+        let (url, seen) = crate::slack::tests::serve(vec![200]).await;
+        let dir = TempDir::new("slack");
+        let shared = with_slack(
+            &dir,
+            &url,
+            &[
+                ("HOST_NAME", "Sam"),
+                ("MEET_URL", "https://meet.example.com/standing?a=1&b=2"),
+            ],
+        );
+        let router = router(shared.clone());
+        let start = open_starts(&router).await[0].clone();
+        let (st, _, r) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.8",
+            &[],
+            json!({"start": start, "name": "Ada <b>& Co", "email": "ada@example.com",
+                   "mode": "video", "zone": "UTC", "ref": "campaign:42", "note": "NOTE-MARKER"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        shared.jobs.idle().await;
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let text = serde_json::from_str::<serde_json::Value>(&seen[0]).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                text.starts_with("New booking: 30-minute call with Sam\n"),
+                "{text}"
+            );
+            for line in [
+                "Name: Ada &lt;b&gt;&amp; Co",
+                "Email: ada@example.com",
+                "Call: Video call",
+                "Video: https://meet.example.com/standing?a=1&amp;b=2",
+                "Ref: campaign:42",
+            ] {
+                assert!(text.contains(line), "{line} is not in {text}");
+            }
+            // the time is the host's (London), not the visitor's
+            assert!(
+                text.contains("When: ") && (text.contains("GMT") || text.contains("BST")),
+                "{text}"
+            );
+            assert!(
+                !text.contains("NOTE-MARKER"),
+                "the note is not sent to Slack"
+            );
+        }
+        // the visitor's answer says nothing of Slack or of the reference
+        assert!(!r.to_string().contains("campaign") && !r.to_string().contains("slack"));
+
+        // cancelling tells it again, with the same reference
+        let saved = std::fs::read_to_string(dir.file()).unwrap();
+        let token = serde_json::from_str::<serde_json::Value>(&saved).unwrap()[0]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, ..) = send(
+            &router,
+            "POST",
+            "/api/cancel",
+            "203.0.113.8",
+            &[],
+            json!({"token": token, "confirm": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        shared.jobs.idle().await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let text = serde_json::from_str::<serde_json::Value>(&seen[1]).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.starts_with("Cancelled: 30-minute call with Sam\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Email: ada@example.com") && text.contains("Ref: campaign:42"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slack_that_refuses_costs_the_booking_nothing() {
+        // every answer is a failure: two tries for the booking, and the booking is made all the same
+        let (url, seen) = crate::slack::tests::serve(vec![500]).await;
+        let dir = TempDir::new("slack-down");
+        let shared = with_slack(&dir, &url, &[]);
+        let router = router(shared.clone());
+        let start = open_starts(&router).await[0].clone();
+        let (st, _, r) = send(
+            &router,
+            "POST",
+            "/api/book",
+            "203.0.113.9",
+            &[],
+            json!({"start": start, "name": "A", "email": "a@example.com", "mode": "video"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        shared.jobs.idle().await;
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(
+            !open_starts(&router).await.contains(&start),
+            "the slot is held"
+        );
     }
 }
